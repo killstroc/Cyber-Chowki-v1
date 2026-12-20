@@ -1,0 +1,23 @@
+# Cyber Chowki built-in known-bad file list (SHA-256 fingerprints, one per line, text after # is the label)
+#
+# Prepared: 2026-12-12 (UTC)
+# Contents: the EICAR anti-virus TEST file only. EICAR is a harmless 68-byte text string that every
+# anti-virus product treats as a test virus; its SHA-256 below was computed from the real EICAR string.
+#
+# Why there are no Linux malware hashes in this file:
+# The task was to build the Linux (ELF) part from the open ThreatFox export. On 2026-12-12 that export no longer
+# exists: https://threatfox.abuse.ch/export/csv/sha256/recent/ answers "410 Gone ... Since 21 October 2026,
+# abuse.ch file exports need an Auth-Key", and the same is true for the MalwareBazaar exports. The ThreatFox
+# and MalwareBazaar APIs also need the free Auth-Key (https://auth.abuse.ch/). No hash was invented or copied
+# from memory to fill the gap.
+#
+# How to get real Linux malware fingerprints: Settings -> "Known-bad file list" -> save your free abuse.ch
+# Auth-Key, then "Download Linux malware from MalwareBazaar" (ELF samples) or "Update from ThreatFox"
+# (Linux "elf." families only). The Console never downloads anything by itself.
+#
+# Licence and attribution (abuse.ch ThreatFox / MalwareBazaar): data from abuse.ch is free to use under
+# abuse.ch's fair use principles and terms of use (https://threatfox.abuse.ch/faq/ , https://abuse.ch/).
+# Commercial or for-profit use may need abuse.ch's paid API. Data imported through the buttons carries the
+# source name "ThreatFox" or "MalwareBazaar (abuse.ch)" and the malware family as its label.
+#
+275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f # EICAR test file

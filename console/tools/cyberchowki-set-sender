@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""cyberchowki-set-sender: one-time setup of the project e-mail sender (the Gmail account that sends registration and confirmation codes).
+
+  cyberchowki-set-sender            ask for the sender Gmail address and its 16-letter app password (hidden prompts), write the sender files
+  cyberchowki-set-sender --test     send a test e-mail from the saved sender to an address typed at the prompt; prints only success or a clear error
+
+The app password is read with a hidden prompt: it is never echoed, never part of the command line and never printed.
+Files (outside the repository, mode 600, owned by you):  <dir>/sender.conf (address + encrypted app password)  and  <dir>/sender.key (random key)
+<dir> = $CYBERCHOWKI_SENDER_DIR, else $XDG_CONFIG_HOME/cyberchowki, else ~/.config/cyberchowki.
+Honest limit: whoever can read BOTH files can read the app password. Revoke the app password at Google after the demo (docs/EMAIL_SENDER.md).
+The format is the one the Console reads (console/core/sender_file.cpp): nonce(16) | ciphertext | tag(32), HMAC-SHA256 counter-mode stream + HMAC-SHA256 tag.
+"""
+import getpass, hashlib, hmac, json, os, re, smtplib, ssl, stat, sys
+from email.message import EmailMessage
+
+def sender_dir():
+    if os.environ.get("CYBERCHOWKI_SENDER_DIR"): return os.environ["CYBERCHOWKI_SENDER_DIR"]
+    if os.environ.get("XDG_CONFIG_HOME"): return os.path.join(os.environ["XDG_CONFIG_HOME"], "cyberchowki")
+    return os.path.join(os.path.expanduser("~"), ".config", "cyberchowki")
+
+def _hm(key, msg): return hmac.new(key, msg, hashlib.sha256).digest()
+def _stream(key, nonce, n):
+    out = b""; i = 0
+    while len(out) < n: out += _hm(key, b"enc" + nonce + i.to_bytes(4, "big")); i += 1
+    return out[:n]
+def seal(plain: bytes, key: bytes, nonce: bytes) -> str:
+    ks = _stream(key, nonce, len(plain)); ct = bytes(a ^ b for a, b in zip(plain, ks))
+    return (nonce + ct + _hm(key, b"mac" + nonce + ct)).hex()
+def open_blob(blob_hex: str, key: bytes) -> bytes:
+    b = bytes.fromhex(blob_hex); nonce, ct, tag = b[:16], b[16:-32], b[-32:]
+    if not hmac.compare_digest(_hm(key, b"mac" + nonce + ct), tag): raise ValueError("the sender files do not match")
+    ks = _stream(key, nonce, len(ct)); return bytes(a ^ b for a, b in zip(ct, ks))
+
+def write_private(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f: f.write(data); f.flush(); os.fsync(f.fileno())
+    os.chmod(path, 0o600)
+
+def save(address, app_password):
+    d = sender_dir(); os.makedirs(d, mode=0o700, exist_ok=True); os.chmod(d, 0o700)
+    key = os.urandom(32); blob = seal(app_password.encode(), key, os.urandom(16))
+    write_private(os.path.join(d, "sender.key"), key.hex())
+    write_private(os.path.join(d, "sender.conf"), json.dumps({"address": address, "blob": blob}))
+    return d
+
+def load():
+    d = sender_dir(); cf, kf = os.path.join(d, "sender.conf"), os.path.join(d, "sender.key")
+    if not (os.path.exists(cf) and os.path.exists(kf)): raise SystemExit("No sender is set up yet. Run cyberchowki-set-sender first.")
+    for f in (cf, kf):
+        if stat.S_IMODE(os.stat(f).st_mode) & 0o077: raise SystemExit("The sender files must be mode 600.")
+    j = json.load(open(cf)); return j["address"], open_blob(j["blob"], bytes.fromhex(open(kf).read().strip())).decode()
+
+def ask(prompt, hidden):
+    if sys.stdin.isatty(): return getpass.getpass(prompt) if hidden else input(prompt)
+    line = sys.stdin.readline(); return line.rstrip("\n")           # non-interactive (tests): still never from the command line
+
+def send_test():
+    address, pw = load(); to = ask("Send the test e-mail to: ", False).strip()
+    if not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", to): raise SystemExit("That is not a valid e-mail address.")
+    msg = EmailMessage(); msg["From"] = address; msg["To"] = to; msg["Subject"] = "Cyber Chowki sender test"; msg.set_content("This is a test from the Cyber Chowki project sender. It works.\n")
+    host, port = os.environ.get("CYBERCHOWKI_SMTP_HOST", "smtp.gmail.com"), int(os.environ.get("CYBERCHOWKI_SMTP_PORT", "465"))
+    try:
+        with smtplib.SMTP_SSL(host, port, context=ssl.create_default_context(), timeout=20) as s: s.login(address, pw); s.send_message(msg)
+    except smtplib.SMTPAuthenticationError: raise SystemExit("Gmail refused the login: check the sender address and the app password.")
+    except (OSError, smtplib.SMTPException) as e: raise SystemExit("The test e-mail could not be sent: " + type(e).__name__)      # never the password, never server text
+    print("Test e-mail sent. Check the inbox (and spam) of " + to)
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--test": return send_test()
+    if len(sys.argv) > 1: raise SystemExit("usage: cyberchowki-set-sender [--test]")
+    address = ask("Sender Gmail address: ", False).strip()
+    if not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", address): raise SystemExit("That is not a valid e-mail address.")
+    pw = re.sub(r"\s", "", ask("App password (16 letters, hidden): ", True))
+    if not 8 <= len(pw) <= 64 or not pw.isprintable(): raise SystemExit("That does not look like a Google app password (16 letters).")
+    d = save(address, pw); print("Saved the sender " + address + " in " + d + " (mode 600). The app password was not shown or stored in plain text.")
+    print("Check it with:  cyberchowki-set-sender --test")
+
+if __name__ == "__main__": main()

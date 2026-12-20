@@ -1,0 +1,4 @@
+#!/bin/sh
+# This script was renamed to cyberchowki-set-sender (the product is spelled Chowki everywhere now). This wrapper only forwards; it will be removed in a later task.
+echo "This script was renamed to cyberchowki-set-sender" >&2
+exec "$(dirname "$0")/cyberchowki-set-sender" "$@"

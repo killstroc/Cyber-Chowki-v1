@@ -1,0 +1,638 @@
+{
+ "version": 1,
+ "note": "Service knowledge for the Permissions page. Patterns match the unit name without .service; | separates alternatives, * is a wildcard. Easy to extend: add one object.",
+ "services": [
+  {
+   "match": "ssh|sshd",
+   "what": "Lets the Console and the admin log in over SSH, with keys only.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "cyberchowki-agent",
+   "what": "The Cyber Chowki Agent: reports to the Console and scans for malware.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "cyberchowki-helper*",
+   "what": "The Cyber Chowki helper: carries out the changes the Console asks for.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "cyberchowki-firewall",
+   "what": "Loads the Cyber Chowki firewall rules at start-up.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "NetworkManager",
+   "what": "Manages the network connections of the PC.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "NetworkManager-wait-online",
+   "what": "Makes start-up wait until the network is ready.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "NetworkManager-dispatcher",
+   "what": "Runs small scripts when the network changes.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "ModemManager",
+   "what": "Handles mobile-broadband modems (3G/4G/5G).",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if this PC has no mobile modem.",
+   "protected": false
+  },
+  {
+   "match": "accounts-daemon",
+   "what": "Keeps the list of user accounts for the desktop login screen.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it on a desktop PC.",
+   "protected": false
+  },
+  {
+   "match": "apache2",
+   "what": "Apache web server: serves web pages from this PC.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if this PC does not host a website.",
+   "protected": false
+  },
+  {
+   "match": "nginx",
+   "what": "Nginx web server: serves web pages from this PC.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if this PC does not host a website.",
+   "protected": false
+  },
+  {
+   "match": "colord",
+   "what": "Manages colour profiles of screens and printers.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it on a desktop PC.",
+   "protected": false
+  },
+  {
+   "match": "cron",
+   "what": "Runs scheduled jobs at fixed times.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it. Many system tasks use it.",
+   "protected": false
+  },
+  {
+   "match": "dbus",
+   "what": "The system message bus: programs talk to each other through it.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "haveged",
+   "what": "Collects extra randomness so the PC can make good keys.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it on a desktop PC.",
+   "protected": false
+  },
+  {
+   "match": "inetd",
+   "what": "Old super-server that starts network services on demand.",
+   "needed": "Not needed, risky",
+   "severity": "High",
+   "fix": "Stop and disable it. Modern PCs do not need it.",
+   "protected": false
+  },
+  {
+   "match": "xinetd",
+   "what": "Old super-server that starts network services on demand.",
+   "needed": "Not needed, risky",
+   "severity": "High",
+   "fix": "Stop and disable it. Modern PCs do not need it.",
+   "protected": false
+  },
+  {
+   "match": "lightdm",
+   "what": "The graphical login screen (LightDM).",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it on a desktop PC.",
+   "protected": true
+  },
+  {
+   "match": "gdm|gdm3",
+   "what": "The graphical login screen (GNOME).",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it on a desktop PC.",
+   "protected": true
+  },
+  {
+   "match": "sddm",
+   "what": "The graphical login screen (KDE).",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it on a desktop PC.",
+   "protected": true
+  },
+  {
+   "match": "polkit",
+   "what": "Decides which programs may do admin tasks for a user.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "rtkit-daemon",
+   "what": "Lets audio programs run with a higher priority.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it on a desktop PC.",
+   "protected": false
+  },
+  {
+   "match": "getty@*",
+   "what": "Shows the text login on a console screen.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "serial-getty@*",
+   "what": "Shows a login on a serial port.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "systemd-journald",
+   "what": "Collects and stores the system logs.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "systemd-logind",
+   "what": "Tracks user logins and sessions.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "systemd-timesyncd",
+   "what": "Keeps the clock right using internet time servers.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it. Wrong time breaks logs and certificates.",
+   "protected": false
+  },
+  {
+   "match": "systemd-udevd",
+   "what": "Detects hardware and creates its device files.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "systemd-userdbd",
+   "what": "Looks up user and group records for the system.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "systemd-resolved",
+   "what": "Resolves host names (DNS) for the PC.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "systemd-networkd",
+   "what": "Configures network interfaces (alternative to NetworkManager).",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "systemd-*",
+   "what": "A core part of systemd, the program that starts and supervises services.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "avahi-daemon",
+   "what": "Finds printers and other devices on the local network (mDNS).",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if you do not need automatic discovery.",
+   "protected": false
+  },
+  {
+   "match": "cups",
+   "what": "Print server: lets this PC print and share printers.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if this PC never prints.",
+   "protected": false
+  },
+  {
+   "match": "cups-browsed",
+   "what": "Finds network printers automatically.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if you do not need automatic printer discovery.",
+   "protected": false
+  },
+  {
+   "match": "bluetooth",
+   "what": "Bluetooth support.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if this PC has no Bluetooth devices.",
+   "protected": false
+  },
+  {
+   "match": "wpa_supplicant",
+   "what": "Connects the PC to Wi-Fi networks.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it if this PC uses Wi-Fi.",
+   "protected": false
+  },
+  {
+   "match": "smbd",
+   "what": "Samba file server: shares files with Windows PCs.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if you do not share files with Windows.",
+   "protected": false
+  },
+  {
+   "match": "nmbd",
+   "what": "Samba name service: announces this PC to Windows networks.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if you do not share files with Windows.",
+   "protected": false
+  },
+  {
+   "match": "vsftpd",
+   "what": "FTP server: sends passwords in clear text.",
+   "needed": "Not needed, risky",
+   "severity": "High",
+   "fix": "Stop and disable it. Use SSH/SFTP instead.",
+   "protected": false
+  },
+  {
+   "match": "proftpd",
+   "what": "FTP server: sends passwords in clear text.",
+   "needed": "Not needed, risky",
+   "severity": "High",
+   "fix": "Stop and disable it. Use SSH/SFTP instead.",
+   "protected": false
+  },
+  {
+   "match": "pure-ftpd",
+   "what": "FTP server: sends passwords in clear text.",
+   "needed": "Not needed, risky",
+   "severity": "High",
+   "fix": "Stop and disable it. Use SSH/SFTP instead.",
+   "protected": false
+  },
+  {
+   "match": "telnetd|telnet|inetutils-telnetd",
+   "what": "Telnet server: remote login without encryption.",
+   "needed": "Not needed, risky",
+   "severity": "High",
+   "fix": "Stop and disable it. Use SSH instead.",
+   "protected": false
+  },
+  {
+   "match": "rpcbind",
+   "what": "Maps remote-procedure-call services to ports (used by NFS).",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if this PC does not use NFS.",
+   "protected": false
+  },
+  {
+   "match": "nfs-server",
+   "what": "NFS file server: shares folders with other Linux PCs.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if you do not share folders over NFS.",
+   "protected": false
+  },
+  {
+   "match": "snmpd",
+   "what": "SNMP agent: tells network tools details about this PC.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if no monitoring tool needs it.",
+   "protected": false
+  },
+  {
+   "match": "tftpd-hpa|tftpd",
+   "what": "TFTP server: file transfer with no login at all.",
+   "needed": "Not needed, risky",
+   "severity": "High",
+   "fix": "Stop and disable it.",
+   "protected": false
+  },
+  {
+   "match": "rsh*|rlogin*|rexec*",
+   "what": "Old remote shell server with no encryption.",
+   "needed": "Not needed, risky",
+   "severity": "High",
+   "fix": "Stop and disable it. Use SSH instead.",
+   "protected": false
+  },
+  {
+   "match": "ntalk|talkd",
+   "what": "Old chat service between users.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it.",
+   "protected": false
+  },
+  {
+   "match": "ypbind|ypserv",
+   "what": "NIS: old shared-login system.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if you do not use NIS.",
+   "protected": false
+  },
+  {
+   "match": "mysql|mysqld",
+   "what": "MySQL database server.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if no program on this PC uses a database.",
+   "protected": false
+  },
+  {
+   "match": "mariadb",
+   "what": "MariaDB database server.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if no program on this PC uses a database.",
+   "protected": false
+  },
+  {
+   "match": "postgresql*",
+   "what": "PostgreSQL database server.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if no program on this PC uses a database.",
+   "protected": false
+  },
+  {
+   "match": "docker",
+   "what": "Docker: runs programs in containers.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if you do not use containers.",
+   "protected": false
+  },
+  {
+   "match": "containerd",
+   "what": "Container runtime used by Docker.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if you do not use containers.",
+   "protected": false
+  },
+  {
+   "match": "ufw",
+   "what": "The firewall (ufw): blocks unwanted network traffic.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "nftables",
+   "what": "Loads the nftables firewall rules.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "rsyslog",
+   "what": "Writes system messages to log files.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it. Logs help to find problems.",
+   "protected": false
+  },
+  {
+   "match": "unattended-upgrades",
+   "what": "Installs security updates automatically.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it. Updates close security holes.",
+   "protected": false
+  },
+  {
+   "match": "packagekit",
+   "what": "Software installer helper for the desktop.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if you install software only on the command line.",
+   "protected": false
+  },
+  {
+   "match": "upower",
+   "what": "Reports battery and power state.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it on a laptop or desktop.",
+   "protected": false
+  },
+  {
+   "match": "udisks2",
+   "what": "Mounts USB sticks and disks for the desktop.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it on a desktop PC.",
+   "protected": false
+  },
+  {
+   "match": "user@*",
+   "what": "Per-user systemd manager for a signed-in user.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "user-runtime-dir@*",
+   "what": "Creates the private runtime folder of a signed-in user.",
+   "needed": "Required",
+   "severity": "Info",
+   "fix": "Keep it. The PC and the Console need it.",
+   "protected": true
+  },
+  {
+   "match": "power-profiles-daemon",
+   "what": "Switches between power-saving and performance modes.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it on a laptop.",
+   "protected": false
+  },
+  {
+   "match": "switcheroo-control",
+   "what": "Chooses between two graphics cards on a laptop.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if this PC has only one graphics card.",
+   "protected": false
+  },
+  {
+   "match": "low-memory-monitor",
+   "what": "Warns programs when memory is nearly full.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it on a desktop PC.",
+   "protected": false
+  },
+  {
+   "match": "geoclue",
+   "what": "Finds the location of the PC for desktop programs.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if no program needs the location.",
+   "protected": false
+  },
+  {
+   "match": "fwupd",
+   "what": "Installs firmware updates for hardware.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Keep it if you want firmware updates.",
+   "protected": false
+  },
+  {
+   "match": "openvpn*",
+   "what": "OpenVPN client or server: a VPN tunnel.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if you do not use this VPN.",
+   "protected": false
+  },
+  {
+   "match": "wg-quick@*|wireguard*",
+   "what": "WireGuard VPN tunnel.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if you do not use this VPN.",
+   "protected": false
+  },
+  {
+   "match": "postfix",
+   "what": "Postfix mail server: sends and receives e-mail.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if this PC does not run a mail server.",
+   "protected": false
+  },
+  {
+   "match": "exim4",
+   "what": "Exim mail server: sends and receives e-mail.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it if this PC does not run a mail server.",
+   "protected": false
+  },
+  {
+   "match": "dnsmasq",
+   "what": "Small DNS and DHCP server.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if this PC does not serve DNS or DHCP.",
+   "protected": false
+  },
+  {
+   "match": "php*-fpm",
+   "what": "PHP engine for web servers.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if this PC hosts no PHP website.",
+   "protected": false
+  },
+  {
+   "match": "ntp|ntpd|chrony|chronyd",
+   "what": "Keeps the clock right using internet time servers.",
+   "needed": "Needed for a desktop PC",
+   "severity": "Info",
+   "fix": "Keep it. Wrong time breaks logs and certificates.",
+   "protected": false
+  },
+  {
+   "match": "tor",
+   "what": "Tor: sends traffic through the anonymising Tor network.",
+   "needed": "Not needed, risky",
+   "severity": "Medium",
+   "fix": "Stop and disable it unless this PC must use Tor.",
+   "protected": false
+  },
+  {
+   "match": "libvirtd|libvirt*|qemu*",
+   "what": "Virtual machine manager (KVM/QEMU).",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Stop and disable it if you do not run virtual machines here.",
+   "protected": false
+  },
+  {
+   "match": "vboxservice|vboxadd*|virtualbox-guest-utils",
+   "what": "VirtualBox guest tools: shared folders, clipboard and screen size for this virtual PC.",
+   "needed": "Optional",
+   "severity": "Low",
+   "fix": "Keep it if this PC is a VirtualBox guest.",
+   "protected": false
+  }
+ ]
+}

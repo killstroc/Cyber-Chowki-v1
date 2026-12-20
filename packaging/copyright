@@ -1,0 +1,19 @@
+Cyber Chowki - Admin Console, Agent and helper
+First-year Intro to Cyber Security project, Air University-E9, F-26-BSCYS-1-B.
+
+Team (as on the Developer page):
+  Ahmad Abdullah          roll no. 2603686
+  Muhammad Yahya Salman   roll no. 2603578
+  Muhammad Hamza Naveed   roll no. 2603614
+  Abdul Raffay Ali        roll no. 2603566
+
+The Cyber Chowki program code was written by the team above with the help of claude code.
+
+Bundled font: Sora, SIL Open Font License 1.1,
+(c) The Sora Project Authors, https://github.com/sora-xor/sora-font
+The font is embedded in the Console binary. It is free to bundle and redistribute under
+the OFL; it is not sold on its own and keeps its name. Full licence text:
+https://openfontlicense.org
+
+Libraries used (installed separately by apt, each under its own licence):
+Qt 6, OpenSSL, libsodium, SQLCipher, libssh, libcurl, nlohmann-json.

@@ -1,0 +1,130 @@
+# Shared by the C++ Console tests (cc::validateSshAction) and the Python helper tests (parse_action).
+# V = must be accepted, I = must be refused.  Escapes: \n = newline, \t = tab.  Both sides must agree on every line.
+V list_findings
+V close_port 23 tcp
+V close_port 65535 udp
+V open_port 8080 tcp
+V open_port 1 udp
+V stop_service telnet.socket
+V stop_service vsftpd
+V stop_service smbd
+V stop_service nmbd
+V start_service vsftpd
+V set_sshd_option PermitRootLogin no
+V set_sshd_option PasswordAuthentication yes
+V set_sshd_option X11Forwarding no
+V set_path_perm /srv/shared root 750
+V set_path_perm /home/shared cyberchowki 700
+V set_path_perm /opt/shared users 640
+V set_path_perm /var/www/uploads www-data 770
+V rollback c-0007
+V rollback c-1234567890
+V  list_findings 
+V close_port   23    tcp
+I
+I  
+I list_findings extra
+I list_findings;
+I list_findings; rm -rf /
+I list_findings && id
+I list_findings & id
+I list_findings | cat
+I list_findings || id
+I list_findings $(id)
+I list_findings `id`
+I list_findings\nid
+I list_findings\tid
+I list_findings\n
+I close_port 23 tcp; rm -rf /
+I close_port $(id) tcp
+I close_port `id` tcp
+I close_port 23 tcp\nls
+I close_port 23 tcp\tls
+I close_port 23 tcp | cat
+I close_port 23 tcp & id
+I close_port 23 tcp > /tmp/x
+I close_port 23 tcp < /etc/passwd
+I close_port "23" tcp
+I close_port '23' tcp
+I close_port 23 tcp\\
+I close_port 22 tcp
+I close_port 22 udp
+I open_port 22 tcp
+I close_port 8443 tcp
+I open_port 8443 udp
+I close_port 0 tcp
+I close_port 65536 tcp
+I close_port 99999999999999999999 tcp
+I close_port 000000000000000000080 tcp
+I close_port -1 tcp
+I close_port 2.3 tcp
+I close_port 0x17 tcp
+I close_port +23 tcp
+I close_port 23 icmp
+I close_port 23 TCP
+I close_port 23
+I close_port tcp 23
+I close_port 23 tcp extra
+I open_port
+I stop_service sshd
+I stop_service ssh
+I stop_service vsftpd; id
+I stop_service ../../etc/passwd
+I stop_service $(id)
+I stop_service telnet.socket vsftpd
+I stop_service
+I start_service cron
+I start_service
+I set_sshd_option PermitRootLogin maybe
+I set_sshd_option PermitRootLogin prohibit-password
+I set_sshd_option Port 2222
+I set_sshd_option AuthorizedKeysFile /tmp/x
+I set_sshd_option PermitRootLogin
+I set_sshd_option PermitRootLogin no extra
+I set_sshd_option PermitRootLogin no;id
+I set_path_perm /etc root 750
+I set_path_perm / root 750
+I set_path_perm /srv/shared/../../etc root 750
+I set_path_perm /srv/shared/ root 750
+I set_path_perm /srv/shared/sub root 750
+I set_path_perm /srv root 750
+I set_path_perm /home/shared/../.. root 750
+I set_path_perm /srv/shared root 777
+I set_path_perm /srv/shared root 755
+I set_path_perm /srv/shared root 4750
+I set_path_perm /srv/shared root rwx
+I set_path_perm /srv/shared Root 750
+I set_path_perm /srv/shared root;id 750
+I set_path_perm /srv/shared $(id) 750
+I set_path_perm /srv/shared 9group 750
+I set_path_perm /srv/shared root
+I set_path_perm /srv/shared root 750 extra
+I rollback
+I rollback c-7
+I rollback c-
+I rollback 0007
+I rollback c-00x7
+I rollback c-0007; id
+I rollback c-0007 c-0008
+I rollback ../c-0007
+I rollback c-12345678901
+I unknown_action
+I rm -rf /
+I sh -c id
+I bash
+I /bin/sh
+I LIST_FINDINGS
+I List_Findings
+I close_port\x0023 tcp
+# NEXT_TASK_26 B4: service units
+V list_services
+I list_services now
+V stop_unit apache2.service
+V start_unit apache2.service
+V stop_unit avahi-daemon.service
+I stop_unit ssh.service
+I stop_unit cyberchowki-agent.service
+I stop_unit getty@tty1.service
+I stop_unit apache2
+I stop_unit apache2.service;reboot
+I stop_unit

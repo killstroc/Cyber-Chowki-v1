@@ -1,0 +1,11 @@
+#!/bin/sh
+# Leaves user data alone on remove and purge; only says where it is.
+set -e
+case "$1" in
+  remove|purge)
+    echo "Cyber Chowki: your data was NOT deleted. It lives in each user's"
+    echo "  ~/.local/share/cyberchowki   and   ~/.config/cyberchowki"
+    echo "Delete those two folders by hand if you want to start fresh."
+    ;;
+esac
+exit 0

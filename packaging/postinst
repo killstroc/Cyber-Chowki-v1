@@ -1,0 +1,4 @@
+#!/bin/sh
+# Creates nothing in any home folder: no data, keys, certificates or accounts. No service is started.
+set -e
+exit 0

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""A fake ufw for the tests (never touches the system).  State: $FAKE_UFW_STATE (JSON), call log: $FAKE_UFW_LOG.
+Supports: version, status, status numbered, --force delete N, [--force] enable, allow PORT/PROTO [comment C],
+allow [proto P] from SRC to any port N [proto P] [comment C].  Output copies the real ufw format."""
+import json, os, sys
+
+SP = os.environ["FAKE_UFW_STATE"]
+LOG = os.environ.get("FAKE_UFW_LOG")
+args = sys.argv[1:]
+if LOG:
+    with open(LOG, "a") as f:
+        f.write(" ".join(args) + "\n")
+try:
+    st = json.load(open(SP))
+except OSError:
+    st = {"active": True, "ipv6": True, "rules": []}
+
+
+def save():
+    json.dump(st, open(SP, "w"))
+
+
+if args[:1] == ["version"]:
+    print("ufw 0.36.2")
+    sys.exit(0)
+if args[:1] == ["status"]:
+    if not st["active"]:
+        print("Status: inactive")
+        sys.exit(0)
+    print("Status: active")
+    if args[1:2] == ["numbered"] or True:
+        print()
+        print("     To                         Action      From")
+        print("     --                         ------      ----")
+        for i, r in enumerate(st["rules"], 1):
+            to = r["to"] + (" (v6)" if r["v6"] else "")
+            src = r["src"] + (" (v6)" if r["v6"] and r["src"] == "Anywhere" else "")
+            print("[%2d] %-26s %-11s %-26s%s" % (i, to, r["action"], src, ("# " + r["comment"]) if r["comment"] else ""))
+    sys.exit(0)
+if args[:2] == ["--force", "delete"] or args[:1] == ["delete"]:
+    n = int(args[-1])
+    if st.get("fail_delete") or n < 1 or n > len(st["rules"]):
+        print("ERROR: could not delete rule", file=sys.stderr)
+        sys.exit(1)
+    del st["rules"][n - 1]
+    save()
+    print("Rule deleted")
+    sys.exit(0)
+if args[-1:] == ["enable"]:
+    st["active"] = True
+    save()
+    sys.exit(0)
+if args[:1] == ["allow"]:
+    a = args[1:]
+    comment = ""
+    if "comment" in a:
+        i = a.index("comment")
+        comment = a[i + 1]
+        a = a[:i]
+    adds = []
+    if len(a) == 1 and "/" in a[0]:
+        port, proto = a[0].split("/")
+        adds.append((port + "/" + proto, "Anywhere", False))
+        if st["ipv6"]:
+            adds.append((port + "/" + proto, "Anywhere", True))
+    else:
+        proto = a[a.index("proto") + 1] if "proto" in a else None
+        src = a[a.index("from") + 1] if "from" in a else "any"
+        port = a[a.index("port") + 1]
+        if proto is None:
+            print("ERROR: need proto", file=sys.stderr)
+            sys.exit(1)
+        v6 = ":" in src
+        if src in ("any", "0.0.0.0/0", "::/0"):
+            src = "Anywhere"
+        adds.append((port + "/" + proto, src, v6))
+    for to, src, v6 in adds:
+        if any(r["to"] == to and r["src"] == src and r["v6"] == v6 and r["action"] == "ALLOW IN" for r in st["rules"]):
+            print("Skipping adding existing rule" + (" (v6)" if v6 else ""))
+            continue
+        st["rules"].append({"to": to, "action": "ALLOW IN", "src": src, "comment": comment, "v6": v6})
+    save()
+    print("Rule added")
+    sys.exit(0)
+print("ERROR: fake ufw does not know: " + " ".join(args), file=sys.stderr)
+sys.exit(1)

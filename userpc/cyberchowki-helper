@@ -1,0 +1,1451 @@
+#!/usr/bin/env python3
+"""cyberchowki-helper: the forced command for the Cyber Chowki Console (SPEC 7.7).
+
+How it is called
+  sshd runs it as the low-privilege account "cyberchowki" (authorized_keys command=...).  The action arrives ONLY in
+  SSH_ORIGINAL_COMMAND.  The helper parses it with a strict grammar (mirrors cc::parseSshAction in the Console), then
+  re-runs itself through "sudo -n cyberchowki-helper --root-stdin" so that only this one program runs as root.
+
+Safety rules
+  * Python 3 standard library only.  No shell, no os.system.  Every external program is started from an argument list.
+  * Anything outside the grammar is refused before any system call.
+  * Every change saves the previous value in a root-only state file and can be undone with "rollback <change_id>".
+  * close_port never touches port 22 or the Console port (8443); rules live in the helper's own nftables table.
+
+Options (for tests and administration)
+  --dry-run ACTION      run an action against a fake system in --state-dir; nothing is executed, no root needed
+  --check ACTION        only parse the action and print {"valid":...}
+  --check-root PATH     is PATH an acceptable managed folder for acl-* actions?  prints {"valid":...}
+  --state-dir DIR       (dry-run only) where the fake state lives
+  --fake-system FILE    (dry-run only) JSON describing the fake system to start from
+  --restore             (root) re-apply saved firewall rules, used at boot
+  --root-stdin          (root, internal) read one action from stdin
+"""
+import fcntl
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+REAL_STATE_DIR = "/var/lib/cyberchowki-helper"
+HELPER_PATH = "/usr/local/bin/cyberchowki-helper"
+SSHD_DROPIN = "/etc/ssh/sshd_config.d/00-cyberchowki.conf"
+NFT_TABLE = "cyberchowki"
+CONSOLE_PORT = 8443
+UFW_CONSOLE_SSH_COMMENT = "cyberchowki-console-ssh"          # the rule setup-user-pc.sh adds for SSH from the Console: never removed here
+UFW_LINE = re.compile(r"^\[\s*(\d+)\]\s+(.*?)\s+((?:ALLOW|DENY|REJECT|LIMIT)(?: IN| OUT| FWD)?)\s+(.*?)(?:\s+#\s*(.*?))?\s*$")
+UFW_TO = re.compile(r"^(\d{1,5})/(tcp|udp)( \(v6\))?$")
+UFW_SRC_OK = re.compile(r"^[0-9A-Fa-f:./]{1,60}$")
+UFW_COMMENT_OK = re.compile(r"^[A-Za-z0-9 _.:@-]{1,80}$")
+
+ALLOWED_SERVICES = ("telnet.socket", "vsftpd", "smbd", "nmbd")
+ALLOWED_SSHD = {"PermitRootLogin": ("yes", "no"), "PasswordAuthentication": ("yes", "no"), "X11Forwarding": ("yes", "no")}
+ALLOWED_MODES = ("700", "750", "770", "640", "600")
+ALLOWED_PATHS = ("/srv/shared", "/home/shared", "/opt/shared", "/var/www/uploads")   # mirrored in the Console
+ACTIONS = ("list_findings", "close_port", "open_port", "stop_service", "start_service", "set_sshd_option", "set_path_perm", "rollback",
+           "list_services", "stop_unit", "start_unit", "acl-get", "acl-set", "acl-undo", "list-dir")
+
+# ---- folder and file access per group (acl-*, list-dir): only inside "managed roots"
+ACL_DEFAULT_ROOT = "/srv/cyberchowki-share"                 # created by setup-user-pc.sh (root, 0750)
+ACL_ROOTS_FILE = "/etc/cyberchowki-helper/acl-roots"         # extra roots, one absolute path per line; only the PC's admin edits it (setup-user-pc.sh --acl-root)
+ACL_DENY = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/dev", "/proc", "/sys", "/run", "/root",
+            "/var/lib/cyberchowki-agent", "/var/lib/cyberchowki-helper", "/etc/cyberchowki-agent", "/etc/cyberchowki-helper", "/usr/local/bin")
+ACL_GROUP_RE = re.compile(r"^cc_[a-z0-9_]{1,21}$")           # cc_<group>, 24 characters at most
+ACL_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+RWX_RE = re.compile(r"^[r-][w-][x-]$")
+ACL_MAX_DEPTH = 8                                            # folders below the root
+ACL_MAX_ITEMS = 2000                                         # entries one recursive change may touch
+ACL_LIST_MAX = 200                                           # entries one list-dir answers
+ACL_NAME_RE = re.compile(r"^[A-Za-z0-9_\-.:]{1,100}$")      # names list-dir shows (the others could not be used in an action anyway)
+
+SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_\-./:@]{1,128}$")      # same set as cc::safeToken
+GROUP_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+CHANGE_RE = re.compile(r"^c-[0-9]{4,10}$")
+UNIT_RE = re.compile(r"^[a-zA-Z0-9@._-]+\.service$")           # NEXT_TASK_26 B4: a plain service unit name
+PROTECTED_UNIT_PREFIXES = ("cyberchowki-", "cyberchoki-", "NetworkManager", "dbus", "systemd-", "getty", "serial-getty", "user@", "user-runtime-dir@", "udev", "polkit", "ssh@")
+PROTECTED_UNITS = ("ssh", "sshd", "polkit", "ufw", "nftables", "lightdm", "gdm", "gdm3", "sddm")
+
+
+def unit_protected(unit):
+    n = unit[:-8] if unit.endswith(".service") else unit
+    return n in PROTECTED_UNITS or n.startswith(PROTECTED_UNIT_PREFIXES)
+
+
+
+class ActionError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------------------------- grammar
+def parse_action(line):
+    """Return (name, args).  Raises ActionError.  Mirrors cc::parseSshAction plus the helper-only rules."""
+    if not isinstance(line, str) or not line or len(line) > 512:
+        raise ActionError("bad length")
+    for ch in line:                                   # only the space may separate tokens; no tabs, newlines, quotes ...
+        if ch != " " and not SAFE_TOKEN.match(ch):
+            raise ActionError("illegal characters")
+    tokens = [t for t in line.split(" ") if t]
+    if not tokens:
+        raise ActionError("empty")
+    for t in tokens:
+        if not SAFE_TOKEN.match(t):
+            raise ActionError("illegal characters")
+    name, args = tokens[0], tokens[1:]
+    if name not in ACTIONS:
+        raise ActionError("unknown action")
+
+    def need(n):
+        if len(args) != n:
+            raise ActionError("wrong argument count")
+
+    if name == "list_findings":
+        need(0)
+    elif name in ("close_port", "open_port"):
+        need(2)
+        if not args[0].isascii() or not args[0].isdigit() or len(args[0]) > 5:
+            raise ActionError("bad port")
+        port = int(args[0])
+        if not 1 <= port <= 65535 or port in (22, CONSOLE_PORT):
+            raise ActionError("port refused")
+        if args[1] not in ("tcp", "udp"):
+            raise ActionError("bad proto")
+    elif name in ("stop_service", "start_service"):
+        need(1)
+        if args[0] not in ALLOWED_SERVICES:
+            raise ActionError("service not allowed")
+    elif name in ("stop_unit", "start_unit"):
+        need(1)
+        if not UNIT_RE.match(args[0]) or len(args[0]) > 128:
+            raise ActionError("bad service name")
+        if unit_protected(args[0]):
+            raise ActionError("this service is protected")
+    elif name == "list_services":
+        need(0)
+    elif name == "set_sshd_option":
+        need(2)
+        if args[0] not in ALLOWED_SSHD or args[1] not in ALLOWED_SSHD[args[0]]:
+            raise ActionError("option not allowed")
+    elif name == "set_path_perm":
+        need(3)
+        if args[0] not in ALLOWED_PATHS:
+            raise ActionError("path not allowed")
+        if not GROUP_RE.match(args[1]):
+            raise ActionError("bad group name")
+        if args[2] not in ALLOWED_MODES:
+            raise ActionError("mode not allowed")
+    elif name == "rollback":
+        need(1)
+        if not CHANGE_RE.match(args[0]):
+            raise ActionError("bad change id")
+    elif name in ("acl-get", "list-dir"):
+        need(1)
+        acl_lexical_path(args[0])
+    elif name == "acl-undo":
+        need(1)
+        if not CHANGE_RE.match(args[0]):
+            raise ActionError("bad change id")
+    elif name == "acl-set":
+        if len(args) < 3 or len(args) > 6:
+            raise ActionError("wrong argument count")
+        acl_lexical_path(args[0])
+        if not ACL_GROUP_RE.match(args[1]):
+            raise ActionError("bad group name")
+        if not RWX_RE.match(args[2]):
+            raise ActionError("bad rwx")
+        acl_set_options(args[3:])
+    return name, args
+
+
+def acl_set_options(rest):
+    """After PATH GROUP RWX: optional 'recursive', then optional 'member USER'.  Returns (recursive, user)."""
+    rest = list(rest)
+    recursive = False
+    if rest and rest[0] == "recursive":
+        recursive = True
+        rest.pop(0)
+    user = None
+    if rest:
+        if len(rest) != 2 or rest[0] != "member" or not ACL_USER_RE.match(rest[1]):
+            raise ActionError("bad option")
+        user = rest[1]
+    return recursive, user
+
+
+def acl_denied(p):
+    if p == "/" or p == "/home":
+        return True
+    for d in ACL_DENY:
+        if p == d or p.startswith(d + "/"):
+            return True
+    if p.startswith("/var/lib/cyberchowki"):                  # /var/lib/cyberchowki*, whatever follows
+        return True
+    if p.startswith("/home/") and p.split("/")[2] != "shared":   # home directories of users (only /home/shared is a shared place)
+        return True
+    return False
+
+
+def acl_lexical_path(p):
+    """Syntax of a path in an acl action: absolute, normalised, no '..', not on the deny-list.  Whether it lies in a managed root is decided when the action runs."""
+    if not isinstance(p, str) or not p.startswith("/") or p == "/" or p.endswith("/") or "//" in p:
+        raise ActionError("bad path")
+    if any(part in ("", ".", "..") for part in p.split("/")[1:]):
+        raise ActionError("bad path")
+    if acl_denied(p):
+        raise ActionError("path not allowed")
+
+
+def acl_root_valid(r):
+    """A managed root must itself be a safe place: never an ancestor of a protected folder either (so /, /var, /var/lib, /home are out)."""
+    try:
+        acl_lexical_path(r)
+    except ActionError:
+        return False
+    if r in ("/var", "/var/lib", "/home", "/usr", "/etc"):
+        return False
+    return not any(d.startswith(r + "/") for d in ACL_DENY) and not "/var/lib/cyberchowki".startswith(r + "/")
+
+
+# ----------------------------------------------------------------------------------------------- the system
+def run(argv, input_text=None, timeout=20):
+    """Start a program from an argument list (never a shell).  Returns (returncode, stdout, stderr)."""
+    p = subprocess.run(argv, input=input_text, capture_output=True, text=True, timeout=timeout, shell=False)
+    return p.returncode, p.stdout, p.stderr
+
+
+class RealSystem:
+    dry_run = False
+
+    def __init__(self):
+        self.ops = []
+
+    # services
+    def service_state(self, name):
+        rc, out, _ = run(["systemctl", "show", "-p", "LoadState", "--value", name])
+        if out.strip() == "not-found" or rc != 0:
+            return None
+        active = run(["systemctl", "is-active", name])[1].strip() == "active"
+        enabled = run(["systemctl", "is-enabled", name])[1].strip() or "unknown"
+        return {"active": active, "enabled": enabled}
+
+    def list_services(self):            # read-only: what systemd says about every service (the Console parses it)
+        return (run(["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain", "--no-pager"])[1],
+                run(["systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager"])[1])
+
+    def service_apply(self, name, active, enabled):
+        if enabled == "enabled":
+            run(["systemctl", "enable", name])
+        elif enabled == "disabled":
+            run(["systemctl", "disable", name])
+        run(["systemctl", "start" if active else "stop", name])
+
+    def service_stop(self, name, disable):
+        run(["systemctl", "disable", "--now", name] if disable else ["systemctl", "stop", name])
+
+    def service_start(self, name):
+        run(["systemctl", "start", name])
+
+    # firewall: the helper's own table only
+    def nft_apply(self, closed):
+        if not closed:
+            run(["nft", "delete", "table", "inet", NFT_TABLE])          # fails harmlessly if it does not exist
+            return True, ""
+        lines = ["add table inet %s" % NFT_TABLE, "delete table inet %s" % NFT_TABLE, "table inet %s {" % NFT_TABLE,
+                 "  chain input {", "    type filter hook input priority -10; policy accept;"]
+        for c in closed:
+            port, proto = int(c["port"]), c["proto"]                       # ints and tcp/udp only: validated earlier
+            if proto == "tcp":
+                lines.append("    tcp dport %d reject with tcp reset" % port)
+            else:
+                lines.append("    udp dport %d reject with icmpx type port-unreachable" % port)
+        lines += ["  }", "}"]
+        rc, _, err = run(["nft", "-f", "-"], input_text="\n".join(lines) + "\n")
+        return rc == 0, err.strip()
+
+    def firewall_active(self):
+        rc, out, _ = run(["nft", "list", "tables"])
+        return rc == 0 and bool(out.strip())
+
+    # ufw (only through the ufw program, argument lists): present and active?  numbered rules, delete by number, add
+    def ufw_installed(self):
+        try:
+            return run(["ufw", "version"])[0] == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def ufw_active(self):
+        try:
+            rc, out, _ = run(["ufw", "status"])
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return rc == 0 and out.lstrip().lower().startswith("status: active")
+
+    def ufw_rules(self):
+        """[{num, to, port, proto, v6, action, src, comment}] for the rules whose 'To' is exactly PORT/PROTO (with or without (v6))."""
+        rc, out, _ = run(["ufw", "status", "numbered"])
+        rules = []
+        if rc != 0:
+            return rules
+        for line in out.splitlines():
+            m = UFW_LINE.match(line.rstrip())
+            if not m:
+                continue
+            t = UFW_TO.match(m.group(2).strip())
+            if not t:
+                continue
+            rules.append({"num": int(m.group(1)), "to": m.group(2).strip(), "port": int(t.group(1)), "proto": t.group(2), "v6": bool(t.group(3)),
+                          "action": m.group(3).strip(), "src": re.sub(r"\s*\(v6\)$", "", m.group(4).strip()), "comment": (m.group(5) or "").strip()})
+        return rules
+
+    def ufw_delete(self, num):
+        rc, _, err = run(["ufw", "--force", "delete", str(int(num))])
+        return rc == 0, err.strip()
+
+    def ufw_add(self, args):
+        rc, _, err = run(["ufw"] + list(args))
+        return rc == 0, err.strip()
+
+    # sshd
+    def sshd_effective(self, key):
+        rc, out, _ = run(["sshd", "-T"])
+        if rc != 0:
+            return None
+        for ln in out.splitlines():
+            parts = ln.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == key.lower():
+                return parts[1].strip().lower()
+        return None
+
+    def read_dropin(self):
+        try:
+            with open(SSHD_DROPIN, "r") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def write_dropin(self, text):
+        if text is None:
+            try:
+                os.unlink(SSHD_DROPIN)
+            except FileNotFoundError:
+                pass
+            return
+        os.makedirs(os.path.dirname(SSHD_DROPIN), exist_ok=True)
+        tmp = SSHD_DROPIN + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, SSHD_DROPIN)
+
+    def sshd_test(self):
+        rc, _, err = run(["sshd", "-t"])
+        return rc == 0, err.strip()
+
+    def sshd_reload(self):
+        for unit in ("ssh", "sshd"):
+            if run(["systemctl", "reload", unit])[0] == 0:
+                return True
+        return False
+
+    # paths and accounts
+    def group_exists(self, name):
+        try:
+            grp.getgrnam(name)
+            return True
+        except KeyError:
+            return False
+
+    def path_info(self, path):
+        """Return {"mode": "755", "group": "root"} or None.  Refuses symlinks (canonical path must equal the allow-listed one)."""
+        if os.path.realpath(path) != path or not os.path.isdir(path) or os.path.islink(path):
+            return None
+        st = os.stat(path)
+        try:
+            g = grp.getgrgid(st.st_gid).gr_name
+        except KeyError:
+            g = str(st.st_gid)
+        return {"mode": "%o" % stat.S_IMODE(st.st_mode), "group": g}
+
+    def path_set(self, path, group, mode):
+        if os.path.realpath(path) != path:
+            raise ActionError("path is a symlink or not canonical")
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)   # race-free: act on the opened directory
+        try:
+            os.fchown(fd, -1, grp.getgrnam(group).gr_gid)
+            os.fchmod(fd, int(mode, 8))
+        finally:
+            os.close(fd)
+
+    # ---- folder and file access (acl-*, list-dir)
+    def acl_roots(self):
+        roots = [ACL_DEFAULT_ROOT]
+        try:
+            with open(ACL_ROOTS_FILE) as f:
+                for ln in f:
+                    ln = ln.split("#", 1)[0].strip()
+                    if ln and ln not in roots and acl_root_valid(ln):
+                        roots.append(ln)
+        except OSError:
+            pass
+        return roots
+
+    def realpath(self, p):
+        return os.path.realpath(p)
+
+    def node_type(self, p):
+        try:
+            m = os.lstat(p).st_mode
+        except OSError:
+            return None
+        return "link" if stat.S_ISLNK(m) else "dir" if stat.S_ISDIR(m) else "file" if stat.S_ISREG(m) else "other"
+
+    def node_info(self, p):
+        st = os.lstat(p)
+        try:
+            owner = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            owner = str(st.st_uid)
+        try:
+            g = grp.getgrgid(st.st_gid).gr_name
+        except KeyError:
+            g = str(st.st_gid)
+        return {"mode": "%o" % stat.S_IMODE(st.st_mode), "owner": owner, "group": g, "size": st.st_size}
+
+    def list_dir(self, p):
+        out = []
+        with os.scandir(p) as it:
+            for e in it:
+                try:
+                    m = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                t = "link" if stat.S_ISLNK(m.st_mode) else "dir" if stat.S_ISDIR(m.st_mode) else "file" if stat.S_ISREG(m.st_mode) else "other"
+                out.append({"name": e.name, "type": t, "size": m.st_size if t == "file" else 0})
+        return out
+
+    def have_acl_tools(self):
+        return shutil.which("setfacl") is not None and shutil.which("getfacl") is not None
+
+    def acl_entries(self, p):
+        rc, out, _ = run(["getfacl", "-p", "-c", p])
+        if rc != 0:
+            raise ActionError("getfacl failed")
+        ents = []
+        for ln in out.splitlines():
+            ln = ln.split("#", 1)[0].strip()
+            if not ln:
+                continue
+            parts = ln.split(":")
+            default = False
+            if parts[0] == "default":
+                default, parts = True, parts[1:]
+            if len(parts) != 3 or parts[0] not in ("user", "group", "mask", "other") or not RWX_RE.match(parts[2]):
+                continue
+            ents.append({"kind": parts[0], "name": parts[1], "perms": parts[2], "default": default})
+        return ents
+
+    def acl_apply(self, p, group, rwx, default):
+        spec = ("g:%s:%s,o::---" % (group, rwx)) if rwx != "---" else "o::---"
+        argv = ["setfacl"] + (["-d"] if default else []) + ["-m", spec, p]
+        rc, _, err = run(argv)
+        if rc != 0:
+            raise ActionError("setfacl failed: %s" % err.strip()[:80])
+        if rwx == "---":
+            run(["setfacl"] + (["-d"] if default else []) + ["-x", "g:%s" % group, p])      # no entry left for the group (missing entry is fine)
+
+    def acl_restore(self, p, entries):
+        lines = []
+        for e in entries:
+            lines.append("%s%s:%s:%s" % ("default:" if e["default"] else "", e["kind"], e["name"], e["perms"]))
+        rc, _, err = run(["setfacl", "--set-file=-", p], input_text="\n".join(lines) + "\n")
+        if rc != 0:
+            raise ActionError("setfacl restore failed: %s" % err.strip()[:80])
+
+    def mode_apply(self, p, group, rwx):
+        """No setfacl: put the group on the item and set its group bits (owner bits stay, others get nothing)."""
+        bits = (4 if rwx[0] == "r" else 0) | (2 if rwx[1] == "w" else 0) | (1 if rwx[2] == "x" else 0)
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            os.fchown(fd, -1, grp.getgrnam(group).gr_gid)
+            os.fchmod(fd, (stat.S_IMODE(st.st_mode) & 0o700) | (bits << 3))
+        finally:
+            os.close(fd)
+
+    def mode_restore(self, p, mode, group):
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fchown(fd, -1, grp.getgrnam(group).gr_gid)
+            os.fchmod(fd, int(mode, 8))
+        finally:
+            os.close(fd)
+
+    def user_uid(self, name):
+        try:
+            return pwd.getpwnam(name).pw_uid
+        except KeyError:
+            return None
+
+    def group_create(self, name):
+        rc, _, err = run(["groupadd", name])
+        if rc != 0:
+            raise ActionError("could not create the group: %s" % err.strip()[:80])
+
+    def user_in_group(self, user, group):
+        try:
+            return user in grp.getgrnam(group).gr_mem
+        except KeyError:
+            return False
+
+    def member_add(self, user, group):
+        if not group.startswith("cc_"):                      # never touch the membership of any other group
+            raise ActionError("refused: only cc_ groups can get members")
+        rc, _, err = run(["usermod", "-aG", group, user])
+        if rc != 0:
+            raise ActionError("could not add the user to the group: %s" % err.strip()[:80])
+
+    def accounts(self):
+        """Return (extra_uid0_names, empty_password_names, login_account_count)."""
+        uid0, nologin, count = [], [], 0
+        try:
+            with open("/etc/passwd") as f:
+                for ln in f:
+                    p = ln.rstrip("\n").split(":")
+                    if len(p) < 7:
+                        continue
+                    if p[2] == "0" and p[0] != "root":
+                        uid0.append(p[0])
+                    if int(p[2]) >= 1000 and not p[6].endswith(("nologin", "false")) and p[0] != "nobody":
+                        count += 1
+        except (OSError, ValueError):
+            pass
+        try:
+            with open("/etc/shadow") as f:
+                for ln in f:
+                    p = ln.split(":")
+                    if len(p) > 1 and p[1] == "":
+                        nologin.append(p[0])
+        except OSError:
+            pass
+        return uid0, nologin, count
+
+
+class DrySystem(RealSystem):
+    """Fake system for --dry-run: nothing is executed.  State is kept in a JSON file so a later call (for example a
+    rollback) sees the effect of an earlier one."""
+    dry_run = True
+    DEFAULT = {
+        "services": {"telnet.socket": {"active": True, "enabled": "enabled"}, "vsftpd": {"active": True, "enabled": "enabled"},
+                     "smbd": {"active": False, "enabled": "disabled"}, "nmbd": {"active": False, "enabled": "disabled"},
+                     "apache2.service": {"active": True, "enabled": "enabled"}, "avahi-daemon.service": {"active": True, "enabled": "disabled"}, "ssh.service": {"active": True, "enabled": "enabled"},
+                     "cups.service": {"active": False, "enabled": "static"}},
+        "units_text": "apache2.service loaded active running The Apache HTTP Server\nssh.service loaded active running OpenBSD Secure Shell server\n", "files_text": "apache2.service enabled enabled\nssh.service enabled enabled\n",
+        "sshd": {"permitrootlogin": "yes", "passwordauthentication": "yes", "x11forwarding": "yes"},
+        "paths": {"/srv/shared": {"mode": "777", "group": "root"}},
+        "groups": ["root", "cyberchowki", "users", "staff"],
+        "uid0": [], "emptypw": [], "login_accounts": 2, "firewall": True,
+        "acl_roots": [], "setfacl": True, "users": {"root": 0, "daemon": 1, "sara": 1001, "omar": 1002}, "members": {},
+        "tree": {
+            ACL_DEFAULT_ROOT: {"type": "dir", "owner": "root", "group": "root", "mode": "750"},
+            ACL_DEFAULT_ROOT + "/reports": {"type": "dir", "owner": "root", "group": "root", "mode": "770"},
+            ACL_DEFAULT_ROOT + "/reports/q1.txt": {"type": "file", "owner": "root", "group": "root", "mode": "640", "size": 120},
+            ACL_DEFAULT_ROOT + "/reports/archive": {"type": "dir", "owner": "root", "group": "root", "mode": "750"},
+            ACL_DEFAULT_ROOT + "/reports/archive/old.txt": {"type": "file", "owner": "root", "group": "root", "mode": "640", "size": 40},
+            ACL_DEFAULT_ROOT + "/notes.txt": {"type": "file", "owner": "root", "group": "root", "mode": "640", "size": 55},
+            ACL_DEFAULT_ROOT + "/shortcut": {"type": "link", "target": "/etc"},
+        },
+    }
+
+    def __init__(self, state_dir, fake_file=None):
+        super().__init__()
+        self.path = os.path.join(state_dir, "fake_system.json")
+        base = json.loads(json.dumps(self.DEFAULT))
+        src = self.path if os.path.exists(self.path) else fake_file
+        if src:
+            with open(src) as f:
+                base.update(json.load(f))
+        self.fake = base
+
+    def save(self):
+        with open(self.path, "w") as f:
+            json.dump(self.fake, f)
+
+    def service_state(self, name):
+        s = self.fake["services"].get(name)
+        return dict(s) if s else None
+
+    def list_services(self):
+        return self.fake.get("units_text", ""), self.fake.get("files_text", "")
+
+    def service_apply(self, name, active, enabled):
+        self.ops.append("restore %s active=%s enabled=%s" % (name, active, enabled))
+        self.fake["services"][name] = {"active": active, "enabled": enabled}
+
+    def service_stop(self, name, disable):
+        self.ops.append("systemctl %s %s" % ("disable --now" if disable else "stop", name))
+        self.fake["services"][name]["active"] = False
+        if disable:
+            self.fake["services"][name]["enabled"] = "disabled"
+
+    def service_start(self, name):
+        self.ops.append("systemctl start %s" % name)
+        self.fake["services"][name]["active"] = True
+
+    def nft_apply(self, closed):
+        self.ops.append("nft table inet %s: %s" % (NFT_TABLE, ", ".join("%s/%s" % (c["port"], c["proto"]) for c in closed) or "(deleted)"))
+        return True, ""
+
+    def firewall_active(self):
+        return bool(self.fake.get("firewall"))
+
+    # fake ufw for --dry-run: self.fake["ufw"] = {"installed": bool, "active": bool, "rules": [{to, action, src, comment}], "fail_delete": bool}
+    def _ufw(self):
+        return self.fake.setdefault("ufw", {"installed": False, "active": False, "rules": []})
+
+    def ufw_installed(self):
+        return bool(self._ufw().get("installed"))
+
+    def ufw_active(self):
+        return bool(self._ufw().get("installed")) and bool(self._ufw().get("active"))
+
+    def ufw_rules(self):
+        out = []
+        for i, r in enumerate(self._ufw().get("rules", []), 1):
+            t = UFW_TO.match(r["to"])
+            if t:
+                out.append({"num": i, "to": r["to"], "port": int(t.group(1)), "proto": t.group(2), "v6": bool(t.group(3)), "action": r.get("action", "ALLOW IN"),
+                            "src": r.get("src", "Anywhere"), "comment": r.get("comment", "")})
+        return out
+
+    def ufw_delete(self, num):
+        if self._ufw().get("fail_delete"):
+            return False, "ERROR: could not delete rule"
+        self.ops.append("ufw delete %d" % num)
+        del self._ufw()["rules"][num - 1]
+        return True, ""
+
+    def ufw_add(self, args):
+        self.ops.append("ufw " + " ".join(args))
+        a = list(args)
+        comment = a[a.index("comment") + 1] if "comment" in a else ""
+        if a[:1] == ["allow"] and len(a) >= 2 and "/" in a[1]:
+            for v6 in (False, True):
+                self._ufw()["rules"].append({"to": a[1] + (" (v6)" if v6 else ""), "action": "ALLOW IN", "src": "Anywhere", "comment": comment})
+        elif a[:2] == ["allow", "from"]:
+            port, proto = a[a.index("port") + 1], a[a.index("proto") + 1]
+            self._ufw()["rules"].append({"to": "%s/%s%s" % (port, proto, " (v6)" if ":" in a[2] else ""), "action": "ALLOW IN", "src": a[2], "comment": comment})
+        return True, ""
+
+    def sshd_effective(self, key):
+        return self.fake["sshd"].get(key.lower())
+
+    def read_dropin(self):
+        return self.fake.get("dropin")
+
+    def write_dropin(self, text):
+        self.ops.append("write %s" % SSHD_DROPIN)
+        self.fake["dropin"] = text
+        base = self.fake.setdefault("sshd_base", dict(self.fake["sshd"]))      # values before our drop-in existed
+        eff = dict(base)
+        for ln in (text or "").splitlines():
+            k, _, v = ln.partition(" ")
+            if k and not k.startswith("#"):
+                eff[k.lower()] = v.strip().lower()
+        self.fake["sshd"] = eff
+
+    def sshd_test(self):
+        self.ops.append("sshd -t")
+        return True, ""
+
+    def sshd_reload(self):
+        self.ops.append("systemctl reload ssh")
+        return True
+
+    def group_exists(self, name):
+        return name in self.fake["groups"]
+
+    def path_info(self, path):
+        p = self.fake["paths"].get(path)
+        return dict(p) if p else None
+
+    def path_set(self, path, group, mode):
+        self.ops.append("chown :%s %s; chmod %s %s" % (group, path, mode, path))
+        self.fake["paths"][path] = {"mode": mode, "group": group}
+
+    # ---- folder and file access (fake tree kept in the JSON state file)
+    def acl_roots(self):
+        roots = [ACL_DEFAULT_ROOT]
+        for r in self.fake.get("acl_roots", []):
+            if r not in roots and acl_root_valid(r):
+                roots.append(r)
+        return roots
+
+    def _node(self, p):
+        return self.fake["tree"].get(p)
+
+    def realpath(self, p):
+        parts, cur = p.split("/")[1:], ""
+        for part in parts:                                    # a symlink anywhere on the way makes the real path something else
+            cur += "/" + part
+            n = self._node(cur)
+            if n and n["type"] == "link":
+                return n.get("target", "/elsewhere")
+        return p
+
+    def node_type(self, p):
+        n = self._node(p)
+        return n["type"] if n else None
+
+    def node_info(self, p):
+        n = self._node(p)
+        return {"mode": n.get("mode", "640"), "owner": n.get("owner", "root"), "group": n.get("group", "root"), "size": n.get("size", 0)}
+
+    def list_dir(self, p):
+        out = []
+        for path, n in self.fake["tree"].items():
+            if path != p and os.path.dirname(path) == p:
+                out.append({"name": os.path.basename(path), "type": n["type"], "size": n.get("size", 0) if n["type"] == "file" else 0})
+        return out
+
+    def have_acl_tools(self):
+        return bool(self.fake.get("setfacl", True))
+
+    def _mode_entries(self, n):
+        m = n.get("mode", "640").rjust(3, "0")[-3:]
+        def rwx(c):
+            v = int(c)
+            return ("r" if v & 4 else "-") + ("w" if v & 2 else "-") + ("x" if v & 1 else "-")
+        return [{"kind": "user", "name": "", "perms": rwx(m[0]), "default": False}, {"kind": "group", "name": "", "perms": rwx(m[1]), "default": False},
+                {"kind": "other", "name": "", "perms": rwx(m[2]), "default": False}]
+
+    def acl_entries(self, p):
+        n = self._node(p)
+        return json.loads(json.dumps(n["acl"])) if n.get("acl") is not None else self._mode_entries(n)
+
+    def acl_apply(self, p, group, rwx, default):
+        self.ops.append("setfacl%s -m g:%s:%s,o::--- %s" % (" -d" if default else "", group, rwx, p))
+        n = self._node(p)
+        ents = self.acl_entries(p)
+        ents = [e for e in ents if not (e["kind"] == "group" and e["name"] == group and e["default"] == default)]
+        if rwx != "---":
+            ents.append({"kind": "group", "name": group, "perms": rwx, "default": default})
+        for e in ents:
+            if e["kind"] == "other" and e["default"] == default:
+                e["perms"] = "---"
+        if default and not any(e["kind"] == "other" and e["default"] for e in ents):
+            ents.append({"kind": "other", "name": "", "perms": "---", "default": True})
+        n["acl"] = ents
+
+    def acl_restore(self, p, entries):
+        self.ops.append("setfacl --set-file=- %s" % p)
+        self._node(p)["acl"] = json.loads(json.dumps(entries))
+
+    def mode_apply(self, p, group, rwx):
+        self.ops.append("chgrp %s %s; chmod group bits %s" % (group, p, rwx))
+        n = self._node(p); bits = (4 if rwx[0] == "r" else 0) | (2 if rwx[1] == "w" else 0) | (1 if rwx[2] == "x" else 0)
+        m = n.get("mode", "640").rjust(3, "0")[-3:]; n["group"] = group; n["mode"] = "%s%d0" % (m[0], bits)
+
+    def mode_restore(self, p, mode, group):
+        self.ops.append("chgrp %s %s; chmod %s %s" % (group, p, mode, p))
+        n = self._node(p); n["group"] = group; n["mode"] = mode
+
+    def user_uid(self, name):
+        return self.fake.get("users", {}).get(name)
+
+    def group_create(self, name):
+        self.ops.append("groupadd %s" % name)
+        self.fake["groups"].append(name)
+
+    def user_in_group(self, user, group):
+        return user in self.fake.get("members", {}).get(group, [])
+
+    def member_add(self, user, group):
+        if not group.startswith("cc_"):
+            raise ActionError("refused: only cc_ groups can get members")
+        self.ops.append("usermod -aG %s %s" % (group, user))
+        self.fake.setdefault("members", {}).setdefault(group, []).append(user)
+
+    def accounts(self):
+        return list(self.fake["uid0"]), list(self.fake["emptypw"]), int(self.fake["login_accounts"])
+
+
+# ----------------------------------------------------------------------------------------------- state file
+class State:
+    """Root-only JSON file holding the closed ports, managed sshd options and every change with its previous value."""
+
+    def __init__(self, directory, dry):
+        self.dir = directory
+        self.dry = dry
+        if not dry:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            os.chmod(directory, 0o700)
+        else:
+            os.makedirs(directory, exist_ok=True)
+        self.path = os.path.join(directory, "state.json")
+        self.lock = open(os.path.join(directory, "lock"), "a+")
+        os.chmod(os.path.join(directory, "lock"), 0o600)
+        fcntl.flock(self.lock, fcntl.LOCK_EX)              # one action at a time
+        self.data = {"counter": 0, "closed": [], "sshd": {}, "changes": []}
+        try:
+            with open(self.path) as f:
+                self.data.update(json.load(f))
+        except (OSError, ValueError):
+            pass
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.data, f)
+        os.replace(tmp, self.path)
+
+    def new_change(self, kind, key, previous, new, undo):
+        self.data["counter"] += 1
+        cid = "c-%04d" % self.data["counter"]
+        self.data["changes"].append({"id": cid, "kind": kind, "key": key, "previous": previous, "new": new,
+                                     "undo": undo, "ts": int(time.time()), "rolled_back": False})
+        return cid
+
+    def find(self, cid):
+        for c in self.data["changes"]:
+            if c["id"] == cid:
+                return c
+        return None
+
+    def close(self):
+        fcntl.flock(self.lock, fcntl.LOCK_UN)
+        self.lock.close()
+
+
+# ----------------------------------------------------------------------------------------------- actions
+def is_closed(state, port, proto):
+    return any(c["port"] == port and c["proto"] == proto for c in state.data["closed"])
+
+
+def act_list_findings(sysm, state):
+    f = []
+    for name in ALLOWED_SERVICES:
+        st = sysm.service_state(name)
+        if st is None:
+            continue                                        # not installed: nothing to report
+        active = st["active"]
+        risky = name in ("telnet.socket", "vsftpd", "smbd")
+        item = {"category": "service", "item": "Service " + name, "current": "active" if active else "inactive",
+                "status": ("bad" if risky else "warn") if active else "ok"}
+        if active:
+            item["fix_label"] = "Stop service"
+            item["fix_action"] = "stop_service " + name
+        f.append(item)
+    for key, bad_val in (("PermitRootLogin", "yes"), ("PasswordAuthentication", "yes"), ("X11Forwarding", "yes")):
+        v = sysm.sshd_effective(key)
+        if v is None:
+            continue
+        risky = v == bad_val
+        item = {"category": "sshd", "item": "sshd " + key, "current": v,
+                "status": ("bad" if key == "PermitRootLogin" else "warn") if risky else "ok"}
+        if risky:
+            item["fix_label"] = "Set to no"
+            item["fix_action"] = "set_sshd_option %s no" % key
+        f.append(item)
+    for path in ALLOWED_PATHS:
+        info = sysm.path_info(path)
+        if not info:
+            continue
+        mode = int(info["mode"], 8)
+        status = "bad" if mode & 0o002 else ("warn" if mode & 0o027 else "ok")
+        item = {"category": "path", "item": "Folder " + path, "current": "%s %s" % (info["mode"], info["group"]), "status": status}
+        if status != "ok" and GROUP_RE.match(info["group"]):
+            item["fix_label"] = "Restrict to 750"
+            item["fix_action"] = "set_path_perm %s %s 750" % (path, info["group"])
+        f.append(item)
+    f.append({"category": "firewall", "item": "Firewall (nftables)", "current": "rules loaded" if sysm.firewall_active() else "no rules",
+              "status": "ok" if sysm.firewall_active() else "warn"})
+    uid0, emptypw, count = sysm.accounts()
+    for n in uid0:
+        f.append({"category": "account", "item": "Extra root account " + n[:30], "current": "uid 0", "status": "bad"})
+    for n in emptypw:
+        f.append({"category": "account", "item": "No password: " + n[:30], "current": "empty password", "status": "bad"})
+    if not uid0 and not emptypw:
+        f.append({"category": "account", "item": "Local accounts", "current": "%d login account(s), none risky" % count, "status": "ok"})
+    return {"ok": True, "findings": f, "closed_ports": ["%d/%s" % (c["port"], c["proto"]) for c in state.data["closed"]]}
+
+
+def ufw_protected(port, proto, comment=""):
+    return (port == 22 and proto == "tcp") or (port == CONSOLE_PORT and proto == "tcp") or UFW_CONSOLE_SSH_COMMENT in (comment or "")
+
+
+def ufw_remove(sysm, state, port, proto):
+    """Close port: when ufw is installed and active, delete its ALLOW rules for exactly PORT/PROTO (IPv4 and IPv6) and remember them.
+    Returns a sentence for the admin ('' when ufw is not active or had nothing for the port)."""
+    if ufw_protected(port, proto) or not sysm.ufw_active():
+        return ""
+    key = "%d/%s" % (port, proto)
+    removed, problem = [], ""
+    for _ in range(20):                                       # numbers shift after every delete: look again each time
+        target = None
+        for r in sysm.ufw_rules():
+            if r["port"] == port and r["proto"] == proto and r["action"] in ("ALLOW", "ALLOW IN") and not ufw_protected(port, proto, r["comment"]):
+                target = r
+                break
+        if target is None:
+            break
+        ok, err = sysm.ufw_delete(target["num"])
+        if not ok:
+            problem = "could not remove a ufw rule for %s (%s)" % (key, err[:80] or "ufw refused")
+            break
+        removed.append({"port": port, "proto": proto, "src": target["src"], "v6": target["v6"], "comment": target["comment"]})
+    if removed:
+        saved = state.data.setdefault("ufw_removed", {})
+        saved[key] = saved.get(key, []) + removed                  # kept in the root-only state file: survives an Agent restart and a reboot
+    if not removed and not problem:
+        return ""
+    v4 = any(not r["v6"] for r in removed)
+    v6 = any(r["v6"] for r in removed)
+    fam = "IPv4 and IPv6" if v4 and v6 else ("IPv4" if v4 else "IPv6")
+    text = ("also removed ufw allow %s (%s)" % (key, fam)) if removed else ""
+    if problem:
+        text = (text + "; " if text else "") + "WARNING: " + problem
+    return text
+
+
+def ufw_restore(sysm, state, port, proto):
+    """Reopen port: put back exactly the ufw rules that close removed.  Returns a sentence ('' when nothing was stored)."""
+    key = "%d/%s" % (port, proto)
+    saved = state.data.get("ufw_removed", {}).get(key)
+    if not saved:
+        return ""
+    if not sysm.ufw_installed():
+        return "WARNING: ufw rules for %s were saved but ufw is not installed any more; they were not restored" % key
+    anywhere = [r for r in saved if r["src"].lower().startswith("anywhere")]
+    specific = [r for r in saved if r not in anywhere]
+    plans = []
+    com = next((r["comment"] for r in saved if r["comment"] and UFW_COMMENT_OK.match(r["comment"])), "")
+    tail = ["comment", com] if com else []
+    a4 = any(not r["v6"] for r in anywhere)
+    a6 = any(r["v6"] for r in anywhere)
+    if a4 and a6:
+        plans.append((["allow", key] + tail, "IPv4 and IPv6"))
+    elif a4:
+        plans.append((["allow", "from", "0.0.0.0/0", "to", "any", "port", str(port), "proto", proto] + tail, "IPv4"))
+    elif a6:
+        plans.append((["allow", "from", "::/0", "to", "any", "port", str(port), "proto", proto] + tail, "IPv6"))
+    for r in specific:
+        if not UFW_SRC_OK.match(r["src"]):
+            continue
+        c = ["comment", r["comment"]] if r["comment"] and UFW_COMMENT_OK.match(r["comment"]) else []
+        plans.append((["allow", "from", r["src"], "to", "any", "port", str(port), "proto", proto] + c, "IPv6" if r["v6"] else "IPv4"))
+    done, failed = [], []
+    for args, fam in plans:
+        ok, err = sysm.ufw_add(args)
+        (done if ok else failed).append((fam, err))
+    if failed:
+        return "WARNING: could not restore ufw allow %s (%s); it stays saved so Reopen can be tried again" % (key, failed[0][1][:80] or "ufw refused")
+    del state.data["ufw_removed"][key]
+    fams = [f for f, _ in done]
+    return "also restored ufw allow %s (%s)" % (key, "IPv4 and IPv6" if "IPv4 and IPv6" in fams or ("IPv4" in fams and "IPv6" in fams) else " and ".join(fams))
+
+
+def act_close_open_port(sysm, state, name, port, proto):
+    port = int(port)
+    closed = is_closed(state, port, proto)
+    key = "%d/%s" % (port, proto)
+    if name == "close_port":
+        if closed:
+            return {"ok": True, "note": "port %s was already blocked by Cyber Chowki" % key, "current": "closed"}
+        state.data["closed"].append({"port": port, "proto": proto})
+        ok, err = sysm.nft_apply(state.data["closed"])
+        if not ok:
+            state.data["closed"].pop()
+            return {"ok": False, "error": "nftables refused the rule: " + err[:120]}
+        cid = state.new_change("close_port", key, "open", "closed", {"port": port, "proto": proto})
+        reply = {"ok": True, "change_id": cid, "previous": "open", "current": "closed"}
+        note = ufw_remove(sysm, state, port, proto)
+        if note:
+            reply["note"] = note
+            if note.startswith("also removed ufw allow"):
+                reply["ufw"] = "removed"
+        return reply
+    if not closed:
+        return {"ok": True, "note": "port %s was not blocked by Cyber Chowki" % key, "current": "open"}
+    state.data["closed"] = [c for c in state.data["closed"] if not (c["port"] == port and c["proto"] == proto)]
+    ok, err = sysm.nft_apply(state.data["closed"])
+    if not ok:
+        state.data["closed"].append({"port": port, "proto": proto})
+        return {"ok": False, "error": "nftables refused: " + err[:120]}
+    cid = state.new_change("open_port", key, "closed", "open", {"port": port, "proto": proto})
+    reply = {"ok": True, "change_id": cid, "previous": "closed", "current": "open"}
+    note = ufw_restore(sysm, state, port, proto)
+    if note:
+        reply["note"] = note
+        if note.startswith("also restored ufw allow"):
+            reply["ufw"] = "restored"
+    return reply
+
+
+def act_service(sysm, state, name, svc):
+    st = sysm.service_state(svc)
+    if st is None:
+        return {"ok": False, "error": "service %s is not installed" % svc}
+    want_active = name in ("start_service", "start_unit")
+    if st["active"] == want_active:
+        return {"ok": True, "note": "service %s is already %s" % (svc, "active" if want_active else "inactive"), "current": "active" if want_active else "inactive"}
+    if want_active:
+        sysm.service_start(svc)
+    else:
+        sysm.service_stop(svc, disable=(st["enabled"] == "enabled"))
+    cid = state.new_change(name, svc, "active" if st["active"] else "inactive", "active" if want_active else "inactive", {"service": svc, "active": st["active"], "enabled": st["enabled"]})
+    return {"ok": True, "change_id": cid, "previous": "%s, %s" % ("active" if st["active"] else "inactive", st["enabled"]), "current": "active" if want_active else "inactive"}
+
+
+def render_dropin(managed):
+    if not managed:
+        return None
+    return "# Managed by cyberchowki-helper. Do not edit by hand.\n" + "".join("%s %s\n" % (k, managed[k]) for k in sorted(managed))
+
+
+def apply_sshd(sysm, state, new_managed, key, expect):
+    """Write the drop-in, check it with sshd -t, reload.  On any failure the old file is restored."""
+    old_text = sysm.read_dropin()
+    sysm.write_dropin(render_dropin(new_managed))
+    ok, err = sysm.sshd_test()
+    if not ok:
+        sysm.write_dropin(old_text)
+        return False, "sshd -t rejected the change: " + err[:120]
+    if not sysm.sshd_reload():
+        sysm.write_dropin(old_text)
+        return False, "sshd could not be reloaded"
+    if expect is not None:
+        eff = sysm.sshd_effective(key)
+        if eff is not None and eff != expect:
+            sysm.write_dropin(old_text)
+            sysm.sshd_reload()
+            return False, "another sshd setting overrides this one (effective value is %s)" % eff
+    return True, ""
+
+
+def act_sshd(sysm, state, key, value):
+    prev_eff = sysm.sshd_effective(key)
+    if prev_eff == value:
+        return {"ok": True, "note": "sshd %s is already %s" % (key, value), "current": value}
+    prev_managed = state.data["sshd"].get(key)
+    new_managed = dict(state.data["sshd"])
+    new_managed[key] = value
+    ok, err = apply_sshd(sysm, state, new_managed, key, value)
+    if not ok:
+        return {"ok": False, "error": err}
+    state.data["sshd"] = new_managed
+    cid = state.new_change("set_sshd_option", key, prev_eff or "unknown", value, {"key": key, "prev_managed": prev_managed})
+    return {"ok": True, "change_id": cid, "previous": prev_eff or "unknown", "current": value}
+
+
+def act_path(sysm, state, path, group, mode):
+    if path not in ALLOWED_PATHS:
+        return {"ok": False, "error": "path not allowed"}
+    if not sysm.group_exists(group):
+        return {"ok": False, "error": "group %s does not exist on this PC" % group}
+    info = sysm.path_info(path)
+    if not info:
+        return {"ok": False, "error": "folder %s does not exist (or is a symlink)" % path}
+    try:
+        sysm.path_set(path, group, mode)
+    except (OSError, ActionError) as e:
+        return {"ok": False, "error": "could not change permissions: %s" % str(e)[:100]}
+    prev = "%s %s" % (info["mode"], info["group"])
+    cid = state.new_change("set_path_perm", path, prev, "%s %s" % (mode, group), {"path": path, "mode": info["mode"], "group": info["group"]})
+    return {"ok": True, "change_id": cid, "previous": prev, "current": "%s %s" % (mode, group)}
+
+
+def act_rollback(sysm, state, cid):
+    c = state.find(cid)
+    if not c:
+        return {"ok": False, "error": "unknown change id"}
+    if c["rolled_back"]:
+        return {"ok": False, "error": "change %s was already rolled back" % cid}
+    u, kind = c["undo"], c["kind"]
+    if kind in ("close_port", "open_port"):
+        port, proto = u["port"], u["proto"]
+        if kind == "close_port":
+            state.data["closed"] = [x for x in state.data["closed"] if not (x["port"] == port and x["proto"] == proto)]
+        elif not is_closed(state, port, proto):
+            state.data["closed"].append({"port": port, "proto": proto})
+        ok, err = sysm.nft_apply(state.data["closed"])
+        if not ok:
+            return {"ok": False, "error": "nftables refused: " + err[:120]}
+        extra = ufw_restore(sysm, state, port, proto) if kind == "close_port" else ufw_remove(sysm, state, port, proto)
+        c["rolled_back"] = True
+        reply = {"ok": True, "change_id": cid, "rolled_back": True, "previous": c["new"], "current": c["previous"]}
+        if extra:
+            reply["note"] = extra
+            if extra.startswith("also restored ufw allow"):
+                reply["ufw"] = "restored"
+            elif extra.startswith("also removed ufw allow"):
+                reply["ufw"] = "removed"
+        return reply
+    elif kind in ("stop_service", "start_service", "stop_unit", "start_unit"):
+        if sysm.service_state(u["service"]) is None:
+            return {"ok": False, "error": "service is no longer installed"}
+        sysm.service_apply(u["service"], u["active"], u["enabled"])
+    elif kind == "set_sshd_option":
+        managed = dict(state.data["sshd"])
+        if u["prev_managed"] is None:
+            managed.pop(u["key"], None)
+        else:
+            managed[u["key"]] = u["prev_managed"]
+        ok, err = apply_sshd(sysm, state, managed, u["key"], None)
+        if not ok:
+            return {"ok": False, "error": err}
+        state.data["sshd"] = managed
+    elif kind == "set_path_perm":
+        if not sysm.group_exists(u["group"]):
+            return {"ok": False, "error": "group %s no longer exists" % u["group"]}
+        try:
+            sysm.path_set(u["path"], u["group"], u["mode"])
+        except (OSError, ActionError) as e:
+            return {"ok": False, "error": "could not restore: %s" % str(e)[:100]}
+    else:
+        return {"ok": False, "error": "this change cannot be rolled back"}
+    c["rolled_back"] = True
+    return {"ok": True, "change_id": cid, "rolled_back": True, "previous": c["new"], "current": c["previous"]}
+
+
+
+# ----------------------------------------------------------------------------------------------- folder and file access
+READ_ONLY_ACTIONS = ("list_findings", "list_services", "acl-get", "list-dir")
+
+
+def rwx_human(rwx):
+    parts = [w for c, w in zip(rwx, ("read", "write", "execute")) if c != "-"]
+    return "+".join(parts) if parts else "no access"
+
+
+def acl_target(sysm, path):
+    """Check a path against the managed roots and the real file system.  Returns (root, type); raises ActionError.
+    Refuses anything outside the roots, too deep, a symlink, or reached through a symlink."""
+    acl_lexical_path(path)
+    root = None
+    for r in sysm.acl_roots():
+        if acl_root_valid(r) and (path == r or path.startswith(r + "/")):
+            root = r
+            break
+    if root is None:
+        raise ActionError("the path is not inside a managed folder")
+    if path[len(root):].count("/") > ACL_MAX_DEPTH:
+        raise ActionError("the path is too deep")
+    if sysm.realpath(root) != root:
+        raise ActionError("the managed folder is a symlink")
+    if sysm.realpath(path) != path:
+        raise ActionError("the path is a symlink or goes through one")
+    t = sysm.node_type(path)
+    if t is None:
+        raise ActionError("the path does not exist")
+    if t == "link":
+        raise ActionError("the path is a symlink")
+    if t not in ("dir", "file"):
+        raise ActionError("only folders and files can be changed")
+    return root, t
+
+
+def acl_walk(sysm, path, kind):
+    """The path and everything inside it (symlinks and special files are skipped, never followed).  Capped."""
+    items, stack = [(path, kind)], [(path, kind, 0)]
+    while stack:
+        p, k, depth = stack.pop()
+        if k != "dir":
+            continue
+        if depth >= ACL_MAX_DEPTH:
+            raise ActionError("the folder is nested too deeply")
+        for e in sorted(sysm.list_dir(p), key=lambda x: x["name"]):
+            if e["type"] not in ("dir", "file"):
+                continue
+            child = p + "/" + e["name"]
+            items.append((child, e["type"]))
+            if len(items) > ACL_MAX_ITEMS:
+                raise ActionError("too many items inside (more than %d); apply it to a smaller folder" % ACL_MAX_ITEMS)
+            stack.append((child, e["type"], depth + 1))
+    return items
+
+
+def group_perms(entries, group):
+    for e in entries:
+        if e["kind"] == "group" and e["name"] == group and not e["default"]:
+            return e["perms"]
+    return "---"
+
+
+def act_acl_get(sysm, state, path):
+    try:
+        root, t = acl_target(sysm, path)
+        info = sysm.node_info(path)
+        if sysm.have_acl_tools():
+            entries, method = sysm.acl_entries(path), "getfacl"
+        else:
+            entries, method = mode_entries(info), "stat"
+    except ActionError as e:
+        return {"ok": False, "error": str(e)}
+    except OSError as e:
+        return {"ok": False, "error": "could not read the permissions: %s" % str(e)[:80]}
+    return {"ok": True, "path": path, "root": root, "type": t, "owner": info["owner"], "group": info["group"], "mode": info["mode"], "method": method, "entries": entries[:64]}
+
+
+def mode_entries(info):
+    m = info["mode"].rjust(3, "0")[-3:]
+    def rwx(c):
+        v = int(c)
+        return ("r" if v & 4 else "-") + ("w" if v & 2 else "-") + ("x" if v & 1 else "-")
+    return [{"kind": "user", "name": "", "perms": rwx(m[0]), "default": False}, {"kind": "group", "name": "", "perms": rwx(m[1]), "default": False},
+            {"kind": "other", "name": "", "perms": rwx(m[2]), "default": False}]
+
+
+def act_list_dir(sysm, state, path):
+    try:
+        root, t = acl_target(sysm, path)
+        if t != "dir":
+            return {"ok": False, "error": "that is a file, not a folder"}
+        raw = sysm.list_dir(path)
+    except ActionError as e:
+        return {"ok": False, "error": str(e)}
+    except OSError as e:
+        return {"ok": False, "error": "could not list the folder: %s" % str(e)[:80]}
+    skipped = sum(1 for e in raw if not ACL_NAME_RE.match(e["name"]))
+    good = sorted([e for e in raw if ACL_NAME_RE.match(e["name"])], key=lambda e: (e["type"] != "dir", e["name"]))
+    return {"ok": True, "path": path, "root": root, "entries": good[:ACL_LIST_MAX], "truncated": len(good) > ACL_LIST_MAX, "skipped": skipped}
+
+
+def act_acl_set(sysm, state, path, group, rwx, rest):
+    try:
+        recursive, user = acl_set_options(rest)
+        root, t = acl_target(sysm, path)
+        if recursive and t != "dir":
+            return {"ok": False, "error": "'recursive' needs a folder"}
+        items = acl_walk(sysm, path, t) if recursive else [(path, t)]
+        if user is not None:
+            uid = sysm.user_uid(user)
+            if uid is None:
+                return {"ok": False, "error": "the PC account %s does not exist on this PC" % user}
+            if uid < 1000 or uid == 65534:
+                return {"ok": False, "error": "%s is a system account; only normal user accounts can join a cc_ group" % user}
+        tools = sysm.have_acl_tools()
+        prev = []
+        for p, k in items:                                    # the previous state of EVERY item, for undo
+            if tools:
+                prev.append({"path": p, "entries": sysm.acl_entries(p)})
+            else:
+                i = sysm.node_info(p)
+                prev.append({"path": p, "mode": i["mode"], "group": i["group"]})
+        created = False
+        if not sysm.group_exists(group):
+            sysm.group_create(group)
+            created = True
+        membership = "none"
+        if user is not None:
+            if sysm.user_in_group(user, group):
+                membership = "already"
+            else:
+                sysm.member_add(user, group)
+                membership = "added"
+        done = 0
+        try:
+            for p, k in items:
+                if tools:
+                    sysm.acl_apply(p, group, rwx, False)           # the access ACL, now
+                    if recursive and k == "dir":
+                        sysm.acl_apply(p, group, rwx, True)        # and the default ACL, so that new items inside inherit it
+                else:
+                    sysm.mode_apply(p, group, rwx)
+                done += 1
+        except (OSError, ActionError) as e:
+            for item in prev[:done + 1]:                       # something failed half way: put back what was already changed
+                try:
+                    if tools:
+                        sysm.acl_restore(item["path"], item["entries"])
+                    else:
+                        sysm.mode_restore(item["path"], item["mode"], item["group"])
+                except (OSError, ActionError):
+                    pass
+            return {"ok": False, "error": "could not change the permissions (changes put back): %s" % str(e)[:100]}
+    except ActionError as e:
+        return {"ok": False, "error": str(e)}
+    except OSError as e:
+        return {"ok": False, "error": "could not change the permissions: %s" % str(e)[:100]}
+    before = group_perms(prev[0]["entries"], group) if tools else None
+    prev_text = "%s: %s" % (group, rwx_human(before)) if tools else "%s: group %s, mode %s" % (path, prev[0]["group"], prev[0]["mode"])
+    new_text = "%s: %s%s" % (group, rwx_human(rwx), " (recursive)" if recursive else "")
+    method = "setfacl" if tools else "chgrp+chmod"
+    note = "" if tools else "setfacl is not installed on this PC, so chgrp and chmod were used on the group bits instead (only one group per item can have access in this mode)."
+    cid = state.new_change("acl_set", path, prev_text, new_text, {"method": method, "group": group, "items": prev})
+    return {"ok": True, "change_id": cid, "previous": prev_text, "current": new_text, "method": method, "items": len(items), "membership": membership, "created_group": created, "note": note}
+
+
+def act_acl_undo(sysm, state, cid):
+    c = state.find(cid)
+    if not c:
+        return {"ok": False, "error": "unknown change id"}
+    if c["kind"] != "acl_set":
+        return {"ok": False, "error": "change %s is not a folder access change" % cid}
+    if c["rolled_back"]:
+        return {"ok": False, "error": "change %s was already rolled back" % cid}
+    u, restored, skipped = c["undo"], 0, 0
+    try:
+        if u["method"] == "setfacl" and not sysm.have_acl_tools():
+            return {"ok": False, "error": "setfacl is no longer installed, so the saved ACL cannot be put back"}
+        for item in u["items"]:
+            try:
+                acl_target(sysm, item["path"])                 # still a real file or folder inside a managed root, not a symlink now
+            except ActionError:
+                skipped += 1
+                continue
+            if u["method"] == "setfacl":
+                sysm.acl_restore(item["path"], item["entries"])
+            else:
+                if not sysm.group_exists(item["group"]):
+                    skipped += 1
+                    continue
+                sysm.mode_restore(item["path"], item["mode"], item["group"])
+            restored += 1
+    except (OSError, ActionError) as e:
+        return {"ok": False, "error": "could not put the old permissions back: %s" % str(e)[:100]}
+    if restored == 0:
+        return {"ok": False, "error": "nothing could be restored (the items are gone or no longer inside a managed folder)"}
+    c["rolled_back"] = True
+    note = "" if not skipped else "%d item(s) were skipped because they no longer exist or moved." % skipped
+    return {"ok": True, "change_id": cid, "rolled_back": True, "previous": c["new"], "current": c["previous"], "items": restored, "skipped": skipped, "note": note}
+
+
+def execute(name, args, sysm, state):
+    if name == "list_findings":
+        return act_list_findings(sysm, state)
+    if name in ("close_port", "open_port"):
+        return act_close_open_port(sysm, state, name, args[0], args[1])
+    if name in ("stop_service", "start_service"):
+        return act_service(sysm, state, name, args[0])
+    if name == "list_services":
+        units, files = sysm.list_services()
+        return {"ok": True, "units": units[:150000], "files": files[:150000]}
+    if name in ("stop_unit", "start_unit"):
+        return act_service(sysm, state, name, args[0])          # the name was checked in parse_action; act_service refuses a unit systemd does not know
+    if name == "set_sshd_option":
+        return act_sshd(sysm, state, args[0], args[1])
+    if name == "set_path_perm":
+        return act_path(sysm, state, args[0], args[1], args[2])
+    if name == "rollback":
+        return act_rollback(sysm, state, args[0])
+    if name == "acl-get":
+        return act_acl_get(sysm, state, args[0])
+    if name == "list-dir":
+        return act_list_dir(sysm, state, args[0])
+    if name == "acl-set":
+        return act_acl_set(sysm, state, args[0], args[1], args[2], args[3:])
+    if name == "acl-undo":
+        return act_acl_undo(sysm, state, args[0])
+    return {"ok": False, "error": "unknown action"}
+
+
+def handle(action, sysm, state_dir):
+    """Parse and execute one action.  Always returns a dict (never raises)."""
+    try:
+        name, args = parse_action(action)
+    except ActionError as e:
+        return {"ok": False, "error": "refused: %s" % e}
+    state = None
+    try:
+        state = State(state_dir, sysm.dry_run)
+        reply = execute(name, args, sysm, state)
+        if reply.get("ok") and name not in READ_ONLY_ACTIONS:
+            state.save()
+        if sysm.dry_run:
+            sysm.save()
+            reply["dry_run"] = True
+            reply["would"] = sysm.ops
+        elif name not in READ_ONLY_ACTIONS:
+            try:
+                import syslog
+                syslog.openlog("cyberchowki-helper")
+                syslog.syslog("%s -> %s" % (action, "ok " + reply.get("change_id", "") if reply.get("ok") else "failed"))
+            except Exception:
+                pass
+        return reply
+    except Exception as e:                                  # never leak a traceback to the Console
+        return {"ok": False, "error": "internal error: %s" % type(e).__name__}
+    finally:
+        if state:
+            state.close()
+
+
+# ----------------------------------------------------------------------------------------------- entry points
+def emit(reply):
+    sys.stdout.write(json.dumps(reply, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    return 0 if reply.get("ok") else 1
+
+
+def main(argv):
+    if "--dry-run" in argv or "--check" in argv:
+        state_dir, fake = os.path.join(os.environ.get("TMPDIR", "/tmp"), "cyberchowki-helper-dry"), None
+        rest, i = [], 1
+        while i < len(argv):
+            if argv[i] == "--state-dir" and i + 1 < len(argv):
+                state_dir = argv[i + 1]; i += 2
+            elif argv[i] == "--fake-system" and i + 1 < len(argv):
+                fake = argv[i + 1]; i += 2
+            else:
+                rest.append(argv[i]); i += 1
+        mode = "--check" if "--check" in rest else "--dry-run"
+        rest = [a for a in rest if a not in ("--dry-run", "--check")]
+        action = " ".join(rest) if rest else os.environ.get("SSH_ORIGINAL_COMMAND", "")
+        if mode == "--check":
+            try:
+                n, a = parse_action(action)
+                print(json.dumps({"valid": True, "action": n, "args": a}))
+                return 0
+            except ActionError as e:
+                print(json.dumps({"valid": False, "error": str(e)}))
+                return 1
+        return emit(handle(action, DrySystem(state_dir, fake), state_dir))
+
+    if "--check-root" in argv:                              # for setup-user-pc.sh: is this a safe managed root?
+        i = argv.index("--check-root")
+        root = argv[i + 1] if i + 1 < len(argv) else ""
+        ok = acl_root_valid(root) and SAFE_TOKEN.match(root) is not None
+        print(json.dumps({"valid": bool(ok), "root": root}))
+        return 0 if ok else 1
+
+    if "--restore" in argv:                                 # boot: put the saved firewall rules back
+        if os.geteuid() != 0:
+            return emit({"ok": False, "error": "must run as root"})
+        state = State(REAL_STATE_DIR, False)
+        ok, err = RealSystem().nft_apply(state.data["closed"])
+        state.close()
+        return emit({"ok": ok, "error": err})
+
+    if "--root-stdin" in argv:                              # internal: second stage, runs as root through sudo
+        if os.geteuid() != 0:
+            return emit({"ok": False, "error": "must run as root"})
+        return emit(handle(sys.stdin.read(600).strip("\n"), RealSystem(), REAL_STATE_DIR))
+
+    # normal entry: forced command from sshd, running as the low-privilege account
+    action = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    if not action:
+        return emit({"ok": False, "error": "interactive logins are not allowed"})
+    try:
+        parse_action(action)                                # refuse bad input BEFORE touching sudo
+    except ActionError as e:
+        return emit({"ok": False, "error": "refused: %s" % e})
+    if os.geteuid() == 0:
+        return emit(handle(action, RealSystem(), REAL_STATE_DIR))
+    try:
+        rc, out, err = run(["sudo", "-n", HELPER_PATH, "--root-stdin"], input_text=action, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return emit({"ok": False, "error": "could not start the privileged helper"})
+    if not out.strip():
+        return emit({"ok": False, "error": "privileged helper gave no answer (sudoers rule missing?)"})
+    sys.stdout.write(out)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

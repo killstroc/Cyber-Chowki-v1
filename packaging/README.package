@@ -1,0 +1,12 @@
+Cyber Chowki - Admin Console
+============================
+Start it from the menu ("Cyber Chowki Admin Console") or in a terminal:  cyberchowki-console
+Lab mode without Gmail (codes are printed in the terminal):               cyberchowki-console --dev
+Real e-mail codes: run  cyberchowki-set-sender  once (hidden prompt for your own Gmail app password).
+
+First start shows the registration. Write the 8 recovery codes on paper.
+User PCs: in the Console add a user ("Connect PC") and type the one short command it shows on the user PC.
+The files for the user PCs are in /usr/share/cyberchowki/userpc/.
+
+Your data lives in ~/.local/share/cyberchowki and ~/.config/cyberchowki (not removed by apt remove).
+Limits of the project: /usr/share/doc/cyberchowki/LIMITATIONS.md

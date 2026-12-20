@@ -1,0 +1,4 @@
+<RCC><qresource prefix="/fonts">
+<file alias="Sora-Regular.ttf">Sora-Regular.ttf</file><file alias="Sora-Medium.ttf">Sora-Medium.ttf</file><file alias="Sora-SemiBold.ttf">Sora-SemiBold.ttf</file>
+<file alias="Sora-Bold.ttf">Sora-Bold.ttf</file><file alias="Sora-ExtraBold.ttf">Sora-ExtraBold.ttf</file><file alias="OFL_NOTE.txt">OFL_NOTE.txt</file>
+</qresource></RCC>

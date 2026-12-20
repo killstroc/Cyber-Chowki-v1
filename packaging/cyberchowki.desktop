@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cyber Chowki Admin Console
+Comment=Security console for a small office: scan, permissions, malware alerts, audit log
+Exec=cyberchowki-console
+Icon=cyberchowki
+Terminal=false
+Categories=System;Security;
+StartupWMClass=cyberchowki-console

@@ -1,0 +1,114 @@
+# Shared by the C++ Console tests (cc::validateAclAction) and the Python helper tests (parse_action) for the folder-access actions.
+# V = must be accepted, I = must be refused.  Both sides must agree on every line.  (Whether a path really lies in a managed folder is decided later, on the PC.)
+V acl-get /srv/cyberchowki-share
+V acl-get /srv/cyberchowki-share/reports/q1.txt
+V list-dir /srv/cyberchowki-share
+V list-dir /srv/cyberchowki-share/reports/archive
+V acl-undo c-0001
+V acl-undo c-1234567890
+V acl-set /srv/cyberchowki-share/reports cc_sales rw-
+V acl-set /srv/cyberchowki-share/reports cc_sales rwx
+V acl-set /srv/cyberchowki-share/reports cc_sales ---
+V acl-set /srv/cyberchowki-share/reports cc_hr r--
+V acl-set /srv/cyberchowki-share/reports cc_sales r-x recursive
+V acl-set /srv/cyberchowki-share/reports cc_sales r-- member sara
+V acl-set /srv/cyberchowki-share/reports cc_sales rw- recursive member sara
+V acl-set /srv/cyberchowki-share/reports cc_it_support rw- member sara_k
+V acl-set /srv/extra/data cc_sales r--
+# ---- path: traversal, shape, deny-list
+I acl-get /srv/cyberchowki-share/../etc
+I acl-get /srv/cyberchowki-share/reports/..
+I acl-get ../etc
+I acl-get srv/cyberchowki-share
+I acl-get /
+I acl-get /srv/cyberchowki-share/
+I acl-get //srv/cyberchowki-share
+I acl-get /srv/./cyberchowki-share
+I acl-get /etc
+I acl-get /etc/passwd
+I acl-get /usr/bin
+I acl-get /bin/sh
+I acl-get /boot
+I acl-get /root
+I acl-get /proc/1
+I acl-get /var/lib/cyberchowki-agent
+I acl-get /var/lib/cyberchowki-helper/state.json
+I acl-get /var/lib/cyberchowkifoo
+I acl-get /home/sara/Documents
+I acl-get /home
+I acl-get /usr/local/bin/cyberchowki-helper
+I list-dir /etc
+I list-dir /
+I list-dir /srv/cyberchowki-share/../../etc
+I list-dir /home/other
+V list-dir /home/shared
+I acl-get
+I acl-get /srv/a /srv/b
+I list-dir
+I list-dir /srv/cyberchowki-share extra
+# ---- shell metacharacters and other illegal characters (the shared grammar refuses them before anything else)
+I acl-get /srv/cyberchowki-share;ls
+I acl-get /srv/cyberchowki-share$(id)
+I acl-get /srv/cyberchowki-share`id`
+I acl-get /srv/cyberchowki-share|cat
+I acl-get /srv/cyberchowki-share&ls
+I acl-get /srv/cyberchowki-share>x
+I acl-get /srv/cyberchowki-share\ndelete
+I acl-get /srv/cyberchowki-share\tx
+I acl-get /srv/cyberchowki-share"x"
+I acl-get /srv/cyberchowki-share'x'
+I acl-get /srv/cyberchowki-share*
+I acl-get /srv/cyberchowki-share?x
+I acl-get /srv/cyberchowki-share~
+I acl-get /srv/cyberchowki-share{a,b}
+I acl-set /srv/cyberchowki-share/reports cc_sales rw-;id
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- recursive;id
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- $(id)
+# ---- group name
+I acl-set /srv/cyberchowki-share/reports sales rw-
+I acl-set /srv/cyberchowki-share/reports root rw-
+I acl-set /srv/cyberchowki-share/reports wheel rwx
+I acl-set /srv/cyberchowki-share/reports sudo rwx
+I acl-set /srv/cyberchowki-share/reports cc_ rw-
+I acl-set /srv/cyberchowki-share/reports CC_sales rw-
+I acl-set /srv/cyberchowki-share/reports cc_Sales rw-
+I acl-set /srv/cyberchowki-share/reports cc_sales-x rw-
+I acl-set /srv/cyberchowki-share/reports cc_aaaaaaaaaaaaaaaaaaaaaa rw-
+I acl-set /srv/cyberchowki-share/reports cc_sales,root rw-
+I acl-set /srv/cyberchowki-share/reports cc_sales:root rw-
+I acl-set /srv/cyberchowki-share/reports cc-sales rw-
+# ---- rwx
+I acl-set /srv/cyberchowki-share/reports cc_sales rw
+I acl-set /srv/cyberchowki-share/reports cc_sales rwxx
+I acl-set /srv/cyberchowki-share/reports cc_sales 755
+I acl-set /srv/cyberchowki-share/reports cc_sales RWX
+I acl-set /srv/cyberchowki-share/reports cc_sales wr-
+I acl-set /srv/cyberchowki-share/reports cc_sales r-w
+I acl-set /srv/cyberchowki-share/reports cc_sales rws
+I acl-set /srv/cyberchowki-share/reports cc_sales rwt
+I acl-set /srv/cyberchowki-share/reports cc_sales +rw
+I acl-set /srv/cyberchowki-share/reports cc_sales
+# ---- options
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- Recursive
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- recurse
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- recursive recursive
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- member
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- member Sara
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- member sara omar
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- member sara recursive
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- member 1sara
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- member sara;id
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- recursive member
+I acl-set /srv/cyberchowki-share/reports cc_sales rw- recursive member sara extra
+# ---- change ids
+I acl-undo
+I acl-undo c-1
+I acl-undo c-abc
+I acl-undo 0001
+I acl-undo c-0001 c-0002
+I acl-undo ../c-0001
+# ---- unknown or wrong-style names
+I acl_get /srv/cyberchowki-share
+I acl-delete /srv/cyberchowki-share
+I list_dir /srv/cyberchowki-share
+I acl-set

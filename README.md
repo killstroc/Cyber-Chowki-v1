@@ -2,7 +2,8 @@
 
 Cyber Chowki is a small-office security console for Linux. An admin runs the **Console** (Qt desktop app) on one PC. Up to 10 user PCs run a small **Agent**. The Console shows risk per user, scans the lab network with Nmap, checks and fixes risky settings over SSH, receives malware alerts (hashes and simple heuristics, not an antivirus) and keeps a tamper-evident audit log with a report for every session.
 
-Student project, Air University (first year, Intro to Cyber Security). Read `docs/LIMITATIONS.md` for what it does not do and `docs/ACCEPTANCE.md` for the checklist.
+Intro to Cyber Security Student project, Air University E9.
+Read `docs/LIMITATIONS.md` for what it does not do and `docs/ACCEPTANCE.md` for the checklist.
 
 ## Features
 - Sign-in with password plus e-mailed one-time code, 8 recovery codes, lockout, forgot-password flow

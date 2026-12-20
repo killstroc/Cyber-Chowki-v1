@@ -41,5 +41,21 @@ The finished `.deb` is built with `packaging/make_release.sh`; customers only ru
 ## Add a user PC
 In **Users & Groups** add the PC; the Console shows ONE short command to type on the user PC. See `docs/ADD_PC.md`.
 
+## Check the download
+Expected SHA-256 of `cyberchowki_1.0_amd64.deb` (from the Releases page):
+
+```
+c73f2cee25bc049239fb2435e9ae2b39fc470788c9e42e512229a374bf4faf05
+```
+
+In the folder where you saved the file, run:
+
+```
+echo "c73f2cee25bc049239fb2435e9ae2b39fc470788c9e42e512229a374bf4faf05  cyberchowki_1.0_amd64.deb" | sha256sum -c
+```
+
+It should print `cyberchowki_1.0_amd64.deb: OK`.
+
+
 ## License and credits
 Program code by the team: Ahmad Abdullah, Muhammad Yahya Salman, Muhammad Hamza Naveed, Abdul Raffay Ali. Font: Sora, SIL Open Font License 1.1 (`assets/fonts/OFL_NOTE.txt`). The team photo is not part of the repository.

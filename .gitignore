@@ -1,0 +1,10 @@
+build/
+*.png
+reports/
+sender.conf
+sender.key
+*.sender
+cyberchowki-sender*
+__pycache__/
+*.pyc
+!packaging/icons/*.png
